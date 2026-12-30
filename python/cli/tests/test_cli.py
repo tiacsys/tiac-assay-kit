@@ -11,9 +11,10 @@ import threading
 import time
 import zlib
 
+import cbor2
 import pytest
 from assay_cli.main import main
-from assay_device import Scripts, read_recording
+from assay_device import Device, Scripts, read_recording
 from fake_device import DeviceFault
 
 
@@ -38,7 +39,9 @@ def test_methods_and_call(assay, capsys, tmp_path, fake):
     assert assay("call", "heater.set", "target=37") == 0
     assert assay("call", "heater.state") == 0
     assert "target = 37.0 °C" in capsys.readouterr().out
-    assert assay("call", "heater.set", "target=200") == 5
+    assert assay("call", "heater.set", "target=200") == 2
+    assert assay("call", "heater.set", "wrong=1") == 2
+    assert assay("call", "heater.set", "target") == 2
     assert "is not from 4 to 95" in capsys.readouterr().err
     assert fake.calls.count("heater.set") == 1
 
@@ -66,7 +69,9 @@ def test_run_saves_the_data(assay, tmp_path, capsys, fake):
     assert len(messages) == record["recording"]["messages"]
     assert "hello from assay" in capsys.readouterr().out
     # The data of a run is never written again.
+    uploads = fake.calls.count("script.begin")
     assert assay("run", script(tmp_path, text), "--out", str(out)) == 5
+    assert fake.calls.count("script.begin") == uploads  # nothing was sent
 
 
 def test_a_script_that_fails(assay, tmp_path):
@@ -78,7 +83,7 @@ def test_no_run_leaves_no_folder(assay, tmp_path, capsys):
     out = tmp_path / "out"
     # The device does not have 17 values.
     values = [f"a{n}=1" for n in range(17)]
-    assert assay("run", script(tmp_path, "x"), *values, "--out", str(out)) == 5
+    assert assay("run", script(tmp_path, "x"), *values, "--out", str(out)) == 2
     assert "17 values" in capsys.readouterr().err
     assert not out.exists()
 
@@ -295,6 +300,87 @@ def test_a_full_disk_does_not_lose_the_result(assay, tmp_path, monkeypatch):
     assert assay("run", script(tmp_path, "x"), "--out", str(out)) == 0
     assert record_of(out)["result"] == "done"
     assert not list(out.glob("*.tmp")) and not (out / ".reserve").exists()
+
+
+def after_start(fake, action):
+    """Do something on the device when the script has just started."""
+    start = fake.do_script_start
+
+    def wrapped(name, values):
+        answer = start(name, values)
+        action()
+        return answer
+
+    fake.do_script_start = wrapped
+
+
+def test_lost_data_makes_the_recording_incomplete(assay, fake, tmp_path):
+    after_start(fake, lambda: fake.telemetry.send(cbor2.dumps([3, 1, 2, 0, 7])))
+    assert assay("run", script(tmp_path, "x"), "--out", str(tmp_path / "out")) == 7
+    recording = record_of(tmp_path / "out")["recording"]
+    assert recording["lost"] == 7 and not recording["complete"]
+
+
+def while_it_runs(fake, action):
+    """Do something when the command waits for the result of the script."""
+
+    def run():
+        while "script.result" not in fake.calls:
+            time.sleep(0.01)
+        action()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def test_only_the_lines_of_this_run(assay, fake, tmp_path, capsys):
+    def another_run():
+        fake.telemetry.event("script", "run", 99)
+        fake.telemetry.event("script", "print", "not ours", state=False)
+        fake.telemetry.event("script", "run", 1)
+        fake._finish(1, "done")
+
+    while_it_runs(fake, another_run)
+    assert assay("run", script(tmp_path, "wait"), "--out", str(tmp_path / "out")) == 0
+    output = capsys.readouterr().out
+    assert "hello from assay" in output and "not ours" not in output
+
+
+def test_the_telemetry_starts_again_during_the_run(assay, fake, tmp_path, capsys):
+    def new_start():
+        fake.telemetry.boot = 77
+        fake.telemetry.cut()
+        time.sleep(0.6)
+        # The new start of the device has a run with the same number.
+        fake.telemetry.event("script", "run", 1)
+        fake.telemetry.event("script", "print", "not ours", state=False)
+        time.sleep(0.2)
+        fake._finish(1, "done")
+
+    while_it_runs(fake, new_start)
+    assert assay("run", script(tmp_path, "wait"), "--out", str(tmp_path / "out")) == 7
+    output = capsys.readouterr()
+    assert "another start of a device" in output.err and "not ours" not in output.out
+
+
+def test_the_device_starts_again_during_the_run(assay, fake, tmp_path):
+    def reboot():
+        while "script.result" not in fake.calls:
+            time.sleep(0.01)
+        fake.reboot()
+        fake.cut_all()
+
+    thread = threading.Thread(target=reboot)
+    thread.start()
+    assert assay("run", script(tmp_path, "wait"), "--out", str(tmp_path / "out")) == 5
+    thread.join()
+    record = record_of(tmp_path / "out")
+    assert record["error"] == "The device started again during the run"
+
+
+def test_an_exception_is_not_a_failed_script(assay, monkeypatch, capsys):
+    monkeypatch.setattr(Device, "connect", lambda *a, **k: 1 / 0)
+    assert assay("methods") == 5
+    assert "internal error" in capsys.readouterr().err
 
 
 def test_without_a_file_system(assay, fake, tmp_path, capsys):

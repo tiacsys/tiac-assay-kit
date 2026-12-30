@@ -14,9 +14,11 @@ from typing import Any
 
 from assay_device import (
     AssayError,
+    BadParameter,
     Device,
     NoMethod,
     NotFound,
+    OutOfRange,
     Refused,
     Scripts,
     telemetry_url,
@@ -27,6 +29,7 @@ from . import values
 from .run import EXIT_UNKNOWN, run_script
 
 EXIT_USAGE = 2
+_LOG = logging.getLogger(__name__)
 
 # A session of a program that just ended without "bye" blocks a new one for this time.
 _REFUSED_WAIT = 6.0
@@ -138,11 +141,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "stop":
             print('assay: to stop a script of "assay run", press Ctrl-C there', file=sys.stderr)
         return EXIT_UNKNOWN
+    except (BadParameter, OutOfRange) as error:
+        print(f"assay: {error}", file=sys.stderr)
+        return EXIT_USAGE
     except (AssayError, OSError) as error:
         print(f"assay: {type(error).__name__}: {error}", file=sys.stderr)
         return EXIT_UNKNOWN
     except KeyboardInterrupt:
         return 130
+    except Exception as error:  # Python would end with 1, which means "the script failed"
+        print(f"assay: internal error: {type(error).__name__}: {error}", file=sys.stderr)
+        _LOG.info("Traceback", exc_info=True)
+        return EXIT_UNKNOWN
 
 
 if __name__ == "__main__":
