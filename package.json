@@ -2,5 +2,9 @@
   "name": "tiacsys-assay-kit",
   "private": true,
   "license": "Apache-2.0",
-  "workspaces": ["web/*"]
+  "workspaces": ["web/*"],
+  "scripts": {
+    "build": "npm run build --workspace web/ide",
+    "start": "npm run start --workspace web/ide"
+  }
 }

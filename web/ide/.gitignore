@@ -1,0 +1,7 @@
+# Output of the build and of Theia
+/lib/
+/src-gen/
+/plugins/
+/gen-esbuild*
+/esbuild.mjs
+.theia/
