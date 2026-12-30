@@ -13,6 +13,8 @@ highlighting and the standard Theia views. It cannot run or debug scripts.
 > **Do not make the port of the IDE reachable from other computers.** Theia has a terminal. Each
 > person who reaches the port can run commands with your user rights. There is no login.
 > The server listens only on `127.0.0.1`. Other users of the same computer can also reach it.
+> The server also accepts requests with a foreign host name. Thus a hostile web page in a browser on
+> this computer can possibly reach it (DNS rebinding). Stop the server when you do not use it.
 
 ## What you need
 
