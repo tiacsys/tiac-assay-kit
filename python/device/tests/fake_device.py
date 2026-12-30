@@ -241,6 +241,8 @@ class FakeDevice(Server):
         self.during_set = None
         self.files = {}
         self.has_files = True
+        self.params = []  # "name=value" that the script uses
+        self.version_that_runs = None  # as if another program replaced the script
         self.tail_delay = 0.05  # from "end" to the last block of samples, None: it never comes
         self.run = 0
         self.results = {}
@@ -415,7 +417,12 @@ class FakeDevice(Server):
                 "list",
                 "reads",
                 [_param("index", "u32")],
-                [_param("name", "text"), _param("file", "bool")],
+                [
+                    _param("name", "text"),
+                    _param("file", "bool"),
+                    _param("size", "u32"),
+                    _param("version", "u32"),
+                ],
             ),
             method(
                 "start",
@@ -445,6 +452,7 @@ class FakeDevice(Server):
                     _param("error", "text"),
                     _param("duration", "u32"),
                     _param("boot", "i64"),
+                    _param("version", "u32"),
                 ],
             ),
         ] + (files if self.has_files else [])
@@ -484,7 +492,8 @@ class FakeDevice(Server):
         names = sorted(self.files)
         if index >= len(names):
             raise DeviceFault(9, f"there are {len(names)} scripts", "index")
-        return {"name": names[index], "file": True}
+        text = self.files[names[index]]
+        return {"name": names[index], "file": True, "size": len(text), "version": zlib.crc32(text)}
 
     def do_script_start(self, name, values=None):
         if self.running is not None:
@@ -493,6 +502,7 @@ class FakeDevice(Server):
             raise DeviceFault(9, f"there is no script {name}", "name")
         text = self.files[name].decode()
         self.run += 1
+        self.version = self.version_that_runs or zlib.crc32(self.files[name])
         self.running, self.name = self.run, name
         self.values = values
         self.telemetry.event("script", "end", None)
@@ -502,6 +512,8 @@ class FakeDevice(Server):
         if values and "params" not in text:
             threading.Timer(0.1, self._finish, (self.run, "refused")).start()
         else:
+            for param in self.params:
+                self.telemetry.event("script", "param", param, state=False)
             self.telemetry.event("script", "print", f"hello from {name}", state=False)
             self.telemetry.block()
             if "wait" not in text and not self.stubborn:
@@ -548,10 +560,10 @@ class FakeDevice(Server):
             raise DeviceFault(9, f"there is no run {run}", "run")
         if run == self.running:
             empty = {"result": None, "error": None, "duration": 0}
-            return {"name": self.name, **empty, "boot": self.boot}
+            return {"name": self.name, **empty, "boot": self.boot, "version": 0}
         if run not in self.results or run <= self.run - 4:
             raise DeviceFault(10, f"the result of run {run} is not kept any more", "run")
-        return {**self.results[run], "boot": self.boot}
+        return {**self.results[run], "boot": self.boot, "version": self.version}
 
     def close(self):
         self._end.set()

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .device import Device
-from .errors import NotFound, NotSupported
+from .errors import NotFound, NotSupported, ProtocolError
 
 NEEDED = ("list", "start", "stop", "abort", "status", "result")
 FILE_METHODS = ("begin", "write", "finish", "delete")
@@ -44,6 +44,7 @@ class RunResult:
     result: str
     error: str | None
     duration_ms: int
+    version: int | None = None  # CRC-32 of the script that ran, if the device says it
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,9 @@ class Status:
 class ScriptEntry:
     name: str
     file: bool  # False: a script of the firmware
+    size: int | None = None
+    # CRC-32 of the text. For a script compiled into the firmware: of the compiled form.
+    version: int | None = None
 
 
 class Scripts:
@@ -107,7 +111,14 @@ class Scripts:
                 entry = self.device.call("script.list", index=len(entries))
             except NotFound:
                 return entries
-            entries.append(ScriptEntry(entry["name"], entry["file"]))
+            entries.append(
+                ScriptEntry(
+                    _field(entry, "name", str),
+                    _field(entry, "file", bool),
+                    _field(entry, "size", int, None),
+                    _field(entry, "version", int, None),
+                )
+            )
 
     def start(self, name: str, values: Mapping[str, Any] | None = None) -> RunId:
         """Start a script.
@@ -116,7 +127,7 @@ class Scripts:
         value comes later with the result "refused".
         """
         result = self.device.call("script.start", name=name, values=dict(values or {}))
-        return RunId(result["boot"], result["run"])
+        return RunId(_field(result, "boot", int), _field(result, "run", int))
 
     def stop(self, run: RunId) -> None:
         """Stop this run, so that its teardown() runs. Raise NotFound if it does not run."""
@@ -128,7 +139,8 @@ class Scripts:
 
     def status(self) -> Status:
         answer = self.device.call("script.status")
-        return Status(answer["running"], RunId(answer["boot"], answer["run"]), answer["name"])
+        run = RunId(_field(answer, "boot", int), _field(answer, "run", int))
+        return Status(_field(answer, "running", bool), run, _field(answer, "name", str, None))
 
     def result(self, run: RunId) -> RunResult | None:
         """Return None while the script runs.
@@ -137,8 +149,27 @@ class Scripts:
         result, and NotFound if the device started again since the run.
         """
         answer = self.device.call("script.result", run=run.number)
-        if answer["boot"] != run.boot:
+        if _field(answer, "boot", int) != run.boot:
             raise NotFound("The device started again. This number belongs to another run now.")
-        if answer["result"] is None:
+        if answer.get("result") is None:
             return None
-        return RunResult(answer["name"], answer["result"], answer["error"], answer["duration"])
+        return RunResult(
+            _field(answer, "name", str),
+            _field(answer, "result", str),
+            _field(answer, "error", str, None),
+            _field(answer, "duration", int),
+            _field(answer, "version", int, None),
+        )
+
+
+_REQUIRED: Any = object()
+
+
+def _field(answer: Mapping[str, Any], name: str, kind: type, default: Any = _REQUIRED) -> Any:
+    """One field of an answer. Raise ProtocolError if it is missing or has another type."""
+    value = answer.get(name)
+    if value is None and default is not _REQUIRED:
+        return default
+    if not isinstance(value, kind):
+        raise ProtocolError(f"The answer has no {kind.__name__} {name!r}", sent=True)
+    return value

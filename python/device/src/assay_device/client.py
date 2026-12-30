@@ -61,6 +61,7 @@ class Hello:
     interval: float  # seconds
     missed: int
     claim: Claim | None
+    app: str | None = None  # the version of the firmware, if the device says it
 
 
 @dataclass(frozen=True)
@@ -77,19 +78,28 @@ def _claim(value: Any) -> Claim | None:
 def _hello(value: Mapping[str, Any]) -> Hello:
     try:
         boot, session = value["session"]
+        interval, missed = value["interval"], value["missed"]
+        counts = (value["checksum"], value["items"], value["size"])
+        numbers = (boot, session, *counts, interval, missed)
+        if not all(isinstance(n, int) for n in numbers) or not isinstance(value["device"], str):
+            raise TypeError("a field has the wrong type")
+        if interval <= 0 or missed <= 0:
+            raise ValueError("interval and missed must be more than 0")
+        app = value.get("app")
         return Hello(
             device=value["device"],
             boot=boot,
             session=session,
-            resumed=value["resumed"],
+            resumed=bool(value["resumed"]),
             checksum=value["checksum"],
             items=value["items"],
             size=value["size"],
-            interval=value["interval"] / 1000,
-            missed=value["missed"],
+            interval=interval / 1000,
+            missed=missed,
             claim=_claim(value["claim"]),
+            app=None if app is None else str(app),
         )
-    except (KeyError, TypeError, ValueError) as error:
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise ProtocolError(f"The hello of the device is not complete: {error}") from error
 
 
