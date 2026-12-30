@@ -31,7 +31,10 @@ A run whose values do not fit the script is `refused`: `setup()` and `main()` do
 **`teardown()` runs**, with the default values. `run.json` has the reason. Add `--no-telemetry` for a firmware without telemetry. Then there is no recording and
 no output of the script.
 
-Press Ctrl-C to stop the script, and a second time to abort it. A third Ctrl-C ends `assay`.
+Press Ctrl-C to stop the script, and a second time to abort it. A third Ctrl-C gives up: `assay`
+saves the data and ends.
+
+Each script name stays on the device. With `--delete-script`, `run` deletes the script at the end.
 
 The device has one session at a time. Thus `assay stop` gets "refused" while `assay run` waits for
 its script. Use it for a script that another program left, for example from the shell.
@@ -56,8 +59,9 @@ The folder and `run.json` exist before the script starts, and stay, also after a
 `result` is `null` while the run goes on, `not_started` if the script did not start, and `unknown`
 if nobody knows how it ended.
 
-The last samples come a short time after the end of the script. `run` waits for them.
-`recording.complete` is false if data is missing, for example after a broken connection. The
+The recording goes on for one second after the end of the script, for the last samples.
+`recording.complete` is false if data is missing, for example after a broken connection. A text
+value that is too long for the telemetry is cut in `params`; `params_cut` names it. The
 telemetry must come from the same device as the RPC: else `run` starts nothing.
 
 ## Exit codes

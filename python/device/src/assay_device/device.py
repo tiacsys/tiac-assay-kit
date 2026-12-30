@@ -142,14 +142,26 @@ class Device:
         else:
             raise NoMethod(f"There is no {name!r}")
 
+    @property
+    def session(self) -> int:
+        """The number of the session: 1 at first, one more after each loss."""
+        return self.client.session
+
     def call(self, name: str, params: Mapping[str, Any] | None = None, /, **more: Any) -> Result:
-        """Call "group.method". Check the parameters first."""
+        """Call "group.method". Check the parameters first.
+
+        With "session=number", raise SessionLost if the device has another session now, and do
+        not send the call. A method with a parameter "session" gets it as this parameter.
+        """
         self._update()
         method = self._description.method(name)
         if method is None:
             raise NoMethod(f"There is no method {name}")
+        session = None
+        if all(p.name != "session" for p in method.params):
+            session = more.pop("session", None)
         checked = method.check({**(params or {}), **more})
-        fields = self.client.call(method.group, method.name, checked)
+        fields = self.client.call(method.group, method.name, checked, session=session)
         result = Result(fields)
         for item in method.result:
             value = result.get(item.name)
@@ -193,7 +205,7 @@ class Device:
 
     def _function(self, method: Method) -> Callable[..., Result]:
         def function(**params: Any) -> Result:
-            return self.call(method.full_name, params)
+            return self.call(method.full_name, **params)
 
         function.__name__ = method.name
         function.__qualname__ = method.full_name
@@ -208,6 +220,13 @@ class Device:
                         annotation=_ANNOTATIONS.get(p.type, Any),
                     )
                     for p in method.params
+                ]
+                + [
+                    inspect.Parameter(
+                        "session", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=int
+                    )
+                    for _ in [0]
+                    if all(p.name != "session" for p in method.params)
                 ],
                 return_annotation=Result,
             )

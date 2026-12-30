@@ -241,6 +241,8 @@ class FakeDevice(Server):
         self.during_set = None
         self.files = {}
         self.has_files = True
+        self.full = False  # no space for a script
+        self.no_result = False  # script.result fails, the script goes on
         self.opens = 0
         self.refuse_until = 0.0
         self.stale_answers = 0  # an answer with another id comes first
@@ -480,6 +482,8 @@ class FakeDevice(Server):
         return {"target": self.target}
 
     def do_script_begin(self, name, size, crc):
+        if self.full:
+            raise DeviceFault(11, "cannot write a file (error -28)")
         if self.running is not None:
             raise DeviceFault(8, f"script {self.name}, run {self.running}")
         self._upload = (name, size, crc, bytearray())
@@ -567,6 +571,8 @@ class FakeDevice(Server):
         return {"running": running, "run": self.run, "boot": self.boot, "name": name}
 
     def do_script_result(self, run):
+        if self.no_result and run == self.running:
+            raise DeviceFault(11, "cannot answer")
         if run > self.run:
             raise DeviceFault(9, f"there is no run {run}", "run")
         if run == self.running:

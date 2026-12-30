@@ -14,7 +14,7 @@ import zlib
 import cbor2
 import pytest
 from assay_cli.main import main
-from assay_device import Device, Scripts, read_recording
+from assay_device import Device, Run, Scripts, read_recording
 from fake_device import DeviceFault
 
 
@@ -237,13 +237,19 @@ def test_the_last_samples_after_the_end(assay, fake, tmp_path):
 
 
 def test_an_incomplete_recording_has_its_own_code(assay, fake, tmp_path, capsys):
-    fake.tail_delay = None
+    after_start(fake, fake.telemetry.cut)
     out = tmp_path / "out"
     assert assay("run", script(tmp_path, "x"), "--out", str(out)) == 7
     record = record_of(out)
     assert record["result"] == "done" and not record["recording"]["complete"]
-    assert record["recording"]["last_samples_missing"] == ["heater"]
     assert "has gaps or no end" in capsys.readouterr().err
+
+
+def test_a_group_that_is_quiet_after_the_end(assay, fake, tmp_path):
+    fake.tail_delay = None  # like a pump that does not move any more
+    out = tmp_path / "out"
+    assert assay("run", script(tmp_path, "x"), "--out", str(out)) == 0
+    assert record_of(out)["recording"]["complete"]
 
 
 def test_telemetry_of_another_device(assay, fake, tmp_path, capsys):
@@ -388,3 +394,146 @@ def test_without_a_file_system(assay, fake, tmp_path, capsys):
     assert assay("run", script(tmp_path, "x"), "--out", str(tmp_path / "out")) == 5
     assert "no file system" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
+
+
+def new_run(fake, device, tmp_path, text, out="out", **more):
+    more.setdefault("telemetry", fake.telemetry.url)
+    run = Run(device, script(tmp_path, text), tmp_path / out, **more)
+    run.start()
+    return run
+
+
+@pytest.fixture
+def device(fake):
+    with Device.connect(fake.address) as device:
+        yield device
+
+
+def test_the_next_run_after_a_lost_session(fake, tmp_path):
+    with Device.connect(fake.address, raise_after_loss=True) as device:
+        device.heater.state()
+        first = new_run(fake, device, tmp_path, "wait")
+        while_it_runs(fake, fake.lose_session)
+        report = first.wait(20)
+        assert report.result == "stopped" and report.record["session_lost"]
+        assert new_run(fake, device, tmp_path, "x", "two").wait(20).result == "done"
+
+
+@pytest.mark.parametrize("leave", [False, True])
+def test_give_up(fake, device, tmp_path, leave):
+    run = new_run(fake, device, tmp_path, "wait", leave_running=leave)
+    while "script.result" not in fake.calls:
+        time.sleep(0.01)
+    run.give_up()
+    report = run.wait(20)
+    assert report.result == ("unknown" if leave else "aborted")
+    assert (fake.running is not None) == leave
+    assert report.same_script is (None if leave else True)
+
+
+def test_give_up_before_the_start_is_sent(fake, device, tmp_path):
+    run = Run(device, script(tmp_path, "x"), tmp_path / "out")
+    execute = run._execute
+
+    def late(outcome):
+        run.give_up()
+        execute(outcome)
+
+    run._execute = late
+    run.start()
+    report = run.wait(20)
+    assert report.result == "not_started" and "script.start" not in fake.calls
+    assert report.complete is None and report.same_script is None
+
+
+def test_stop_between_the_check_and_the_start(fake, device, tmp_path):
+    run = Run(device, script(tmp_path, "x"), tmp_path / "out")
+    execute = run._execute
+
+    def late(outcome):
+        run.stop()
+        execute(outcome)
+
+    run._execute = late
+    run.start()
+    assert run.wait(20).result == "not_started" and "script.start" not in fake.calls
+
+
+def test_a_script_that_cannot_be_followed_is_aborted(fake, device, tmp_path):
+    fake.no_result = True
+    abort = fake.do_script_abort
+
+    def then_answer(run):
+        fake.no_result = False
+        abort(run)
+
+    fake.do_script_abort = then_answer
+    report = new_run(fake, device, tmp_path, "wait").wait(20)
+    assert report.result == "aborted" and fake.running is None
+
+
+def test_a_start_with_no_answer_is_aborted(fake, tmp_path):
+    start = fake.do_script_start
+
+    def slow(name, values):
+        answer = start(name, values)
+        time.sleep(1.0)
+        return answer
+
+    fake.do_script_start = slow
+    with Device.connect(fake.address, call_timeout=0.7) as device:
+        report = new_run(fake, device, tmp_path, "wait").wait(20)
+    assert report.result == "aborted" and report.run.number == 1 and fake.running is None
+    assert type(report.failure).__name__ == "CallTimeout"
+
+
+def test_no_late_lines_and_slow_live_view(fake, device, tmp_path):
+    release = threading.Event()
+    lines = []
+    run = new_run(
+        fake, device, tmp_path, "x", on_line=lines.append, on_message=lambda _: release.wait(30)
+    )
+    report = run.wait(20)
+    release.set()
+    assert lines == ["hello from assay"]  # not behind on_message
+    assert report.complete and report.messages_dropped > 0
+
+
+def test_the_script_is_deleted_at_the_end(assay, fake, tmp_path):
+    out = tmp_path / "out"
+    assert assay("run", script(tmp_path, "x"), "--delete-script", "--out", str(out)) == 0
+    assert not fake.files
+
+
+def test_a_full_file_system(assay, fake, tmp_path, capsys):
+    fake.full = True
+    assert assay("run", script(tmp_path, "x"), "--out", str(tmp_path / "out")) == 5
+    assert "--delete-script" in capsys.readouterr().err
+
+
+def test_the_version_in_the_list_before_the_start(assay, fake, tmp_path, capsys):
+    entry = fake.do_script_list
+    fake.do_script_list = lambda index: {**entry(index), "version": 1}
+    assert assay("run", script(tmp_path, "x"), "--out", str(tmp_path / "out")) == 5
+    assert "Nothing was started" in capsys.readouterr().err
+    assert "script.start" not in fake.calls and not (tmp_path / "out").exists()
+
+
+def test_params_of_this_run_only(assay, fake, tmp_path):
+    def another_run():
+        fake.telemetry.event("script", "run", 99)
+        fake.telemetry.event("script", "param", "theirs=1", state=False)
+        fake.telemetry.event("script", "run", 1)
+        fake.telemetry.event("script", "param", 'ours="abc...', state=False)
+        fake._finish(1, "done")
+
+    while_it_runs(fake, another_run)
+    assert assay("run", script(tmp_path, "wait"), "--out", str(tmp_path / "out")) == 0
+    record = record_of(tmp_path / "out")
+    assert record["params"] == {"ours": "abc"} and record["params_cut"] == ["ours"]
+
+
+@pytest.mark.parametrize("address", ["foo:bar", "foo:99999"])
+def test_a_wrong_device_address(capsys, address):
+    assert main(["--device", address, "methods"]) == 2
+    assert "host:port" in capsys.readouterr().err

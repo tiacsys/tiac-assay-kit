@@ -4,6 +4,7 @@
 
 import inspect
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -29,6 +30,7 @@ from assay_device import (
     TelemetryReader,
     read_recording,
 )
+from assay_device.calls import Dispatcher
 from assay_device.telemetry import Block, Event, Hello
 
 
@@ -95,13 +97,80 @@ def test_a_long_method_and_a_new_session(fake, device):
     device.heater.state()
 
 
-def test_a_session_lost_between_calls(fake, device):
-    fake.lose_session()
-    wait_for(lambda: fake.count == 2 and device.client.connected)
-    with pytest.raises(SessionLost) as raised:
+def test_a_session_lost_between_calls(fake):
+    with Device.connect(fake.address, raise_after_loss=True) as device:
+        fake.lose_session()
+        wait_for(lambda: fake.count == 2 and device.client.connected)
+        with pytest.raises(SessionLost) as raised:
+            device.heater.set(target=37)
+        assert not raised.value.sent and "heater.set" not in fake.calls
         device.heater.set(target=37)
-    assert not raised.value.sent and "heater.set" not in fake.calls
-    device.heater.set(target=37)
+
+
+def test_without_an_option_only_a_call_with_the_old_session_raises(fake, device):
+    session = device.session
+    device.heater.set(target=37, session=session)
+    fake.lose_session()
+    wait_for(lambda: device.session != session and device.client.connected)
+    with ThreadPoolExecutor(3) as pool:
+        for _ in range(9):
+            pool.submit(device.heater.state).result()
+    with pytest.raises(SessionLost) as raised:
+        device.heater.set(target=40, session=session)
+    assert not raised.value.sent and fake.calls.count("heater.set") == 1
+    device.heater.set(target=40, session=device.session)
+    assert "session" in inspect.signature(device.heater.set).parameters
+
+
+def test_a_slow_on_event_does_not_lose_the_session(fake):
+    release = threading.Event()
+    seen = []
+
+    def slow(event):
+        seen.append(device.heater.state())  # a function of the program can call the device
+        release.wait(30)
+
+    device = Device.connect(fake.address, on_event=slow)
+    fake.set_claim("someone")
+    wait_for(lambda: seen)
+    time.sleep(fake.interval * fake.missed / 1000 + 0.5)
+    assert fake.count == 1 and len(fake.links) == 1
+    fake.set_claim(None)
+    release.set()
+    device.close()
+
+
+def test_refused_wait_gets_the_session_when_it_is_free(fake):
+    fake.refuse_until = time.monotonic() + 1.0
+    with Device.connect(fake.address, refused_wait=5) as device:
+        device.heater.state()
+
+
+def test_the_queue_of_a_slow_function():
+    release = threading.Event()
+    got = []
+    calls = Dispatcher("test", limit=3)
+    calls.put(lambda _: release.wait(30), None)
+    wait_for(lambda: not calls._items)
+    for number in range(10):
+        calls.put(got.append, number)
+    assert calls.dropped == 7
+    release.set()
+    calls.close(idle=2.0)
+    calls.put(got.append, 99)
+    assert got == [7, 8, 9]
+
+
+def test_no_call_after_close():
+    release = threading.Event()
+    got = []
+    calls = Dispatcher("test")
+    calls.put(lambda _: release.wait(30), None)
+    calls.put(got.append, 1)
+    calls.close(idle=0.2)
+    release.set()
+    time.sleep(0.2)
+    assert got == [] and calls.dropped == 1
 
 
 def test_malformed_fails_the_open_call(fake, device):
@@ -234,7 +303,7 @@ def test_a_lost_device_says_if_the_call_was_sent(fake):
 
 def test_each_thread_learns_that_the_session_is_gone(fake):
     states = []
-    with Device.connect(fake.address, on_state=states.append) as device:
+    with Device.connect(fake.address, on_state=states.append, raise_after_loss=True) as device:
         with ThreadPoolExecutor(1) as one, ThreadPoolExecutor(1) as other:
             one.submit(device.heater.set, target=37).result()
             other.submit(device.heater.state).result()

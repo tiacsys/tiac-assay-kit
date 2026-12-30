@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib.metadata import version
@@ -22,6 +23,7 @@ EXIT_CODES = {"done": 0, "failed": 1, "stopped": 3, "aborted": 4, "refused": 6}
 EXIT_UNKNOWN = 5
 EXIT_INCOMPLETE = 7  # the script is done, but the recording is not complete
 EXIT_INTERRUPTED = 130
+_GIVE_UP_WAIT = 10.0  # seconds for the end of the run after "give up"
 
 
 def _write(stream: TextIO, text: str) -> None:
@@ -87,6 +89,7 @@ def run_script(
     values: dict[str, Any],
     out: Path,
     name: str | None = None,
+    delete_script: bool = False,
 ) -> int:
     """Run the script, print its output and return the exit code."""
     run = Run(
@@ -98,6 +101,7 @@ def run_script(
         telemetry=telemetry_url,
         on_line=line,
         on_note=say,
+        delete_script=delete_script,
         client={"name": "assay", "version": version("tiacsys-assay-cli")},
     )
     with _interrupts(run):
@@ -118,14 +122,21 @@ def run_script(
 
 
 def _wait(run: Run, device: Device) -> RunReport:
-    report = None
-    while report is None:
+    """Wait for the report. A third Ctrl-C gives up, and a fourth one does not wait."""
+    given_up: float | None = None
+    while True:
         try:
-            report = run.wait(0.2)
+            if report := run.wait(0.2):
+                return report
+            if given_up is not None and time.monotonic() - given_up > _GIVE_UP_WAIT:
+                device.close()  # ends a call that waits
         except KeyboardInterrupt:
-            run.give_up()
-            device.close()  # ends a call that waits
-    return report
+            if given_up is None:
+                say("Give up: abort the script and save the data")
+                run.give_up()
+                given_up = time.monotonic()
+            else:
+                device.close()
 
 
 def _end(report: RunReport, out: Path) -> int:
@@ -147,10 +158,10 @@ def _end(report: RunReport, out: Path) -> int:
         say(f"The values do not fit: {error}")
     else:
         say(f"Run {run.number}: {report.result}{f': {error}' if error else ''}")
-    if not report.complete:
+    if report.complete is False:
         say(f"The recording has gaps or no end, see {out / 'run.json'}")
-    if not report.saved or not report.same_script:
+    if not report.saved or report.same_script is False:
         return EXIT_UNKNOWN
-    if report.result == "done" and not report.complete:
+    if report.result == "done" and report.complete is False:
         return EXIT_INCOMPLETE
     return EXIT_CODES.get(report.result, EXIT_UNKNOWN)

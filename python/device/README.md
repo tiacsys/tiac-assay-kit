@@ -53,11 +53,30 @@ with `sent` false if it does not come.
 An answer that does not agree with the contract raises `ProtocolError`. The client waits a short
 time, then connects again.
 
-Each thread that uses the device learns about a lost session: its next call raises `SessionLost`.
-To be sure of the session also in a new thread, keep `device.client.session` and give it to
-`client.call(..., session=number)`. To hear about the connection, give `on_state=function`. It gets
-`"disconnected"`, `"connected"`, `"session-lost"`, `"lost"` or `"closed"`, in the thread of the
-client. It must not call the device.
+A `SessionLost` comes to each call that was on the way. A call after that goes into the new
+session, also if your program does not know about the loss. To hear about the connection, give
+`on_state=function`. It gets `"disconnected"`, `"connected"`, `"session-lost"`, `"lost"` or
+`"closed"`. To send a call only if the session is still the one that you know, give its number.
+`client.call` and each method take `session=`:
+
+```python
+from assay_device import Device, SessionLost
+
+with Device.connect("127.0.0.1", on_state=print) as device:
+    session = device.session
+    device.heater.set(target=37, session=session)
+    try:
+        device.heater.state(session=session)
+    except SessionLost:
+        session = device.session  # the device switched things off: set them up again
+        device.heater.set(target=37, session=session)
+```
+
+A program with one thread can give `raise_after_loss=True` instead. Then the next call of each
+thread raises `SessionLost` once after a loss.
+
+`on_state` and `on_event` run in one thread of their own. They can call the device, and a slow one
+does not disturb the session.
 
 The device has one session at a time. A second program gets `Refused`.
 
@@ -132,9 +151,18 @@ with Device.connect("127.0.0.1") as device:
     print(report.result, report.complete, report.failure)
 ```
 
-One `Run` reads the telemetry for both: the recording, and `on_message` for a live view. The
-functions `on_line`, `on_note` and `on_message` run in a thread of the `Run`. A slow one does not
-stop the recording.
+One `Run` reads the telemetry for both: the recording, and `on_message` for a live view.
+`on_line` and `on_note` run in one thread of the `Run`, and `on_message` in another. A slow one does
+not stop the recording. If `on_message` is too slow, the oldest messages are dropped for it, and
+`report.messages_dropped` counts them.
+
+* The recording goes on for `tail` seconds (1.0) after the end of the script, for the last samples.
+* `report.complete` and `report.same_script` are None if this is not known, for example without
+  telemetry.
+* `run.give_up()` aborts the script and saves what is there. A `Run` that cannot follow its script,
+  for example after `CallTimeout`, aborts it too. With `leave_running` the script goes on.
+* With `delete_script=True`, the `Run` deletes the script on the device at the end. Without it,
+  scripts with new names fill the file system of the device.
 
 ## Another link
 

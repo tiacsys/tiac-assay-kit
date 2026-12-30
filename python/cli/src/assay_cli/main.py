@@ -66,6 +66,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--out", type=Path, required=True, help="folder for the data of this run")
     run.add_argument("--name", help="name of the script on the device")
     run.add_argument(
+        "--delete-script", action="store_true", help="delete the script on the device at the end"
+    )
+    run.add_argument(
         "--no-telemetry",
         action="store_true",
         help="for a firmware without telemetry: no recording and no output of the script",
@@ -105,7 +108,9 @@ def _command(args: argparse.Namespace) -> int:
             url = args.telemetry or telemetry_url(split_address(args.device)[0])
             if args.no_telemetry:
                 url = None
-            return run_script(device, url, args.script, script_values, args.out, args.name)
+            return run_script(
+                device, url, args.script, script_values, args.out, args.name, args.delete_script
+            )
         else:
             return _stop(Scripts(device), args.abort)
     return 0
@@ -134,6 +139,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.CRITICAL, format="assay: %(message)s"
     )
+    try:
+        port = split_address(args.device)[1]
+    except ValueError:
+        port = 0
+    if not 0 < port < 65536:
+        print(f"assay: --device is host or host:port, not {args.device!r}", file=sys.stderr)
+        return EXIT_USAGE
     try:
         return _command(args)
     except Refused as error:

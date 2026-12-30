@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import codec
+from .calls import Dispatcher
 from .errors import (
     AssayError,
     CallError,
@@ -123,16 +124,17 @@ class Client:
     """A session with one device.
 
     Create it with a function that opens a transport. The client calls it again after a broken
-    connection. "on_event" and "on_state" run in the thread of the client. They must not call the
-    device.
+    connection.
 
-    "on_state" tells the state of the connection: "disconnected", "connected" (the same session
-    again), "session-lost" (a new session: the device stopped the script of the old one), "lost"
-    and "closed".
+    "on_event" gets the events of the device, and "on_state" the state of the connection:
+    "disconnected", "connected" (the same session again), "session-lost" (a new session: the
+    device stopped the script of the old one), "lost" and "closed". Both run in one thread of
+    their own, one after the other. A slow one does not disturb the session.
 
-    A thread that made a call learns that its session is gone: its next call raises SessionLost,
-    also if other threads heard of it before. "session" counts the sessions. A program that gives
-    this number to call() is sure that the call runs in that session.
+    "session" counts the sessions of this client. A call with a session raises SessionLost if
+    the client has another one now. A call that was on the way when the session ended always
+    raises SessionLost. With "raise_after_loss", each thread also gets this error at its next
+    call, for a program with one thread that does not look at "session" or "on_state".
     """
 
     def __init__(
@@ -146,11 +148,14 @@ class Client:
         refused_wait: float = 0.0,
         reconnect_timeout: float = 15.0,
         call_timeout: float = 30.0,
+        raise_after_loss: bool = False,
     ) -> None:
         self._connect = connect
         self._name = name
         self._on_event = on_event
         self._on_state = on_state
+        self._raise_after_loss = raise_after_loss
+        self._calls = Dispatcher("assay-events", limit=1000)
         self._hello_timeout = hello_timeout
         self._refused_wait = refused_wait
         self._reconnect_timeout = reconnect_timeout
@@ -204,6 +209,10 @@ class Client:
         The client continues to connect.
         """
         return self._lost
+
+    def accept_session(self) -> None:
+        """With "raise_after_loss": this thread knows the session of now."""
+        self._seen.session = self._session_number
 
     def open(self) -> Hello:
         """Connect and start the session.
@@ -264,6 +273,7 @@ class Client:
                     ConnectionLost("The client is closed", sent=self._request.attempted)
                 )
         self._notify("closed")
+        self._calls.close(idle=2.0, total=2.0)
 
     def __enter__(self) -> Client:
         if self._thread is None:
@@ -278,7 +288,8 @@ class Client:
     ) -> dict[str, Any]:
         """Call a method without a check of the parameters. Return the fields of the result.
 
-        With "session", raise SessionLost if the client has another session now.
+        With "session", raise SessionLost if the client has another session now, and do not
+        send the call.
         """
         answer = self._exchange(
             lambda i: [codec.CALL, i, group, method, dict(params)], session=session
@@ -303,8 +314,6 @@ class Client:
     ) -> list[Any]:
         if os.getpid() != self._process:
             raise AssayError("This client belongs to the parent process. Open a new one.")
-        if threading.current_thread() is self._thread:
-            raise AssayError("on_event and on_state must not call the device")
         # Taken before the wait for other calls: the session that this thread knows
         seen = getattr(self._seen, "session", self._session_number)
         self._seen.session = seen
@@ -322,11 +331,10 @@ class Client:
                     raise ConnectionLost("The device is lost. This call was not sent.")
                 if self._thread is None or self._closing.is_set():
                     raise ConnectionLost("The client is not open")
-                if seen != self._session_number or session not in (None, self._session_number):
+                lost = self._raise_after_loss and seen != self._session_number
+                if lost or session not in (None, self._session_number):
                     self._seen.session = self._session_number
-                    raise SessionLost(
-                        "The session was lost since the last call. This call was not sent."
-                    )
+                    raise SessionLost("The session was lost. This call was not sent.")
                 self._last_id = self._last_id % 0xFFFFFFFF + 1
                 request = _Request(self._last_id, codec.encode(build(self._last_id)))
                 if len(request.data) > self.hello.size:
@@ -487,11 +495,7 @@ class Client:
             _, group, name, value = message[:4]
             if group == "rpc" and name == "claim":
                 value = self._claim = _claim(value)
-            if self._on_event is not None:
-                try:
-                    self._on_event(Event(group, name, value))
-                except Exception:
-                    _LOG.exception("on_event failed")
+            self._calls.put(self._on_event, Event(group, name, value))
 
     def _drop(self) -> None:
         if self._transport is not None:
@@ -506,11 +510,7 @@ class Client:
             self._notify("disconnected")
 
     def _notify(self, state: str) -> None:
-        if self._on_state is not None:
-            try:
-                self._on_state(state)
-            except Exception:
-                _LOG.exception("on_state failed")
+        self._calls.put(self._on_state, state)
 
     def _die(self, kind: type[CallError], message: str) -> None:
         with self._state:
