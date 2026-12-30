@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 TiaC Systems
 # SPDX-License-Identifier: Apache-2.0
 
+import errno
 import json
 import os
 import signal
@@ -11,7 +12,8 @@ import time
 
 import pytest
 from assay_cli.main import main
-from assay_device import read_recording
+from assay_device import Scripts, read_recording
+from fake_device import DeviceFault
 
 
 @pytest.fixture
@@ -147,6 +149,109 @@ def test_without_telemetry(assay, tmp_path):
     out = tmp_path / "out"
     assert assay("run", script(tmp_path, "x"), "--no-telemetry", "--out", str(out)) == 0
     assert [p.name for p in out.iterdir()] == ["run.json"]
+
+
+def record_of(out):
+    return json.loads((out / "run.json").read_text())
+
+
+@pytest.mark.parametrize("theirs", ["run.json", "recording.cbor"])
+def test_the_files_of_another_process_stay(assay, fake, tmp_path, theirs):
+    out = tmp_path / "out"
+    finish = fake.do_script_finish
+
+    def other_process():  # between the check of the folder and the start
+        finish()
+        out.mkdir()
+        (out / theirs).write_text("theirs")
+
+    fake.do_script_finish = other_process
+    assert assay("run", script(tmp_path, "x"), "--out", str(out)) == 5
+    assert (out / theirs).read_text() == "theirs"
+    assert [p.name for p in out.iterdir()] == [theirs]
+    assert "script.start" not in fake.calls
+
+
+def test_the_record_is_there_before_the_start(assay, fake, tmp_path):
+    out = tmp_path / "out"
+    seen = []
+    start = fake.do_script_start
+
+    def look(name, values):
+        seen.append(record_of(out))
+        return start(name, values)
+
+    fake.do_script_start = look
+    assert assay("run", script(tmp_path, "x"), "--out", str(out)) == 0
+    assert seen[0]["result"] is None and seen[0]["run"] is None
+
+
+def test_an_interrupt_during_the_start_keeps_the_record(assay, tmp_path, monkeypatch):
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Scripts, "start", interrupt)
+    assert assay("run", script(tmp_path, "x"), "--out", str(tmp_path / "out")) == 130
+    record = record_of(tmp_path / "out")
+    assert record["result"] == "unknown" and "Nobody knows" in record["error"]
+    assert record["end"] and (tmp_path / "out" / "recording.cbor").stat().st_size > 0
+
+
+def test_a_start_that_the_device_rejects(assay, fake, tmp_path):
+    def busy(name, values):
+        raise DeviceFault(8, "script shell, run 1")
+
+    fake.do_script_start = busy
+    assert assay("run", script(tmp_path, "x"), "--out", str(tmp_path / "out")) == 5
+    assert record_of(tmp_path / "out")["result"] == "not_started"
+
+
+def test_no_record_no_start(assay, fake, tmp_path, monkeypatch):
+    def full(*args):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    assert assay("run", script(tmp_path, "x"), "--out", str(tmp_path / "out")) == 5
+    assert "script.start" not in fake.calls
+    assert not list((tmp_path / "out").iterdir())
+
+
+def test_the_last_samples_after_the_end(assay, fake, tmp_path):
+    fake.tail_delay = 0.4
+    out = tmp_path / "out"
+    assert assay("run", script(tmp_path, "x"), "--out", str(out)) == 0
+    record = record_of(out)
+    assert record["recording"]["complete"]
+    blocks = [m.body for m in read_recording(out / "recording.cbor") if hasattr(m.body, "data")]
+    assert blocks[-1].at > record["device_time_us"]["end"]
+
+
+def test_an_incomplete_recording_has_its_own_code(assay, fake, tmp_path, capsys):
+    fake.tail_delay = None
+    out = tmp_path / "out"
+    assert assay("run", script(tmp_path, "x"), "--out", str(out)) == 7
+    record = record_of(out)
+    assert record["result"] == "done" and not record["recording"]["complete"]
+    assert record["recording"]["last_samples_missing"] == ["heater"]
+    assert "has gaps or no end" in capsys.readouterr().err
+
+
+def test_telemetry_of_another_device(assay, fake, tmp_path, capsys):
+    fake.telemetry.boot = 5
+    assert assay("run", script(tmp_path, "x"), "--out", str(tmp_path / "out")) == 5
+    assert "Nothing was started" in capsys.readouterr().err
+    assert "script.start" not in fake.calls and not (tmp_path / "out").exists()
+
+
+def test_a_closed_output_does_not_stop_the_recording(fake, tmp_path):
+    command = [sys.executable, "-m", "assay_cli.main", "--device", fake.address]
+    command += ["--telemetry", fake.telemetry.url, "run", script(tmp_path, "x")]
+    command += ["--out", str(tmp_path / "out")]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process.stdout.close()  # like "| head" after its last line
+    errors = process.stderr.read()
+    assert process.wait(30) == 0, errors
+    assert record_of(tmp_path / "out")["recording"]["complete"]
 
 
 def test_without_a_file_system(assay, fake, tmp_path, capsys):

@@ -47,6 +47,14 @@ The telemetry has one reader at a time: close the live page before a run.
 | `recording.cbor` | All telemetry messages. The live page of the device opens it.  |
 | `run.json`       | Script, values, run and device, start and end time, and result |
 
+The folder and `run.json` exist before the script starts, and stay, also after an error or Ctrl-C.
+`result` is `null` while the run goes on, `not_started` if the script did not start, and `unknown`
+if nobody knows how it ended.
+
+The last samples come a short time after the end of the script. `run` waits for them.
+`recording.complete` is false if data is missing, for example after a broken connection. The
+telemetry must come from the same device as the RPC: else `run` starts nothing.
+
 ## Exit codes
 
 | Code | Meaning                                      |
@@ -58,3 +66,4 @@ The telemetry has one reader at a time: close the live page before a run.
 | 4    | The script was aborted                       |
 | 5    | An error, or the result is unknown           |
 | 6    | The values do not fit: `main()` did not run  |
+| 7    | The script is done, the recording not complete |
