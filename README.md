@@ -19,6 +19,23 @@ them, and store the data.
 | [`python/device`](python/device)     | Library: RPC client and telemetry reader  |
 | [`python/cli`](python/cli)           | Command `assay`: run a script, save data  |
 
+## Get started
+
+1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/). uv also gets Python.
+2. Get a device. Without a board, build the sample `samples/rpc` of
+   [Bridle](https://github.com/tiacsys/bridle) for `native_sim` in your west workspace, and start
+   it. It listens on the same computer:
+
+   ```console
+   $ west build -b native_sim/native/64 bridle/samples/rpc -- \
+       "-DEXTRA_CONF_FILE=script.conf;telemetry.conf" -DEXTRA_DTC_OVERLAY_FILE=script.overlay
+   $ ./build/zephyr/zephyr.exe
+   ```
+
+3. In the root folder of the kit, run `uv sync`, then `uv run assay methods`.
+
+## Checks
+
 Run the checks and the tests in the root folder:
 
 ```console

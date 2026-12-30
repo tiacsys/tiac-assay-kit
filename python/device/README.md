@@ -21,6 +21,9 @@ with Device.connect("127.0.0.1") as device:  # "host" or "host:port", default po
 The library builds `device.heater.set` from the description that the device sends. It generates no
 code. In a notebook, use Tab to complete a name and `?` to read its help.
 
+A `Device` from `connect` ends its session with `close()`, at the end of the `with` block, or
+when the program has no reference to it any more. After a fork, open a new one in the child.
+
 Before it sends a call, the library examines the type and the limits of each parameter. An error
 of the library and an error of the device have the same classes, for example `OutOfRange` or
 `Busy`. Each one has `code`, `reason` and `parameter`. All errors are subclasses of `AssayError`.
@@ -87,14 +90,18 @@ that the library cannot read does not stop it.
 ## Scripts
 
 ```python
-from assay_device import Scripts
+import time
+from pathlib import Path
 
-scripts = Scripts(device)
-scripts.upload("dose", Path("dose.lua").read_bytes())
-run = scripts.start("dose", {"volume": 3})
-while (result := scripts.result(run)) is None:
-    time.sleep(0.5)
-print(result.result, result.error)  # "done", "failed", "stopped", "aborted" or "refused"
+from assay_device import Device, Scripts
+
+with Device.connect("127.0.0.1") as device:
+    scripts = Scripts(device)
+    scripts.upload("dose", Path("dose.lua").read_bytes())
+    run = scripts.start("dose", {"volume": 3})
+    while (result := scripts.result(run)) is None:
+        time.sleep(0.5)
+    print(result.result, result.error)  # "done", "failed", "stopped", "aborted" or "refused"
 ```
 
 `start` examines only the number and the length of the values. A wrong name, type or value gives
@@ -102,6 +109,32 @@ the result `refused`. The device keeps only the last results: `result` raises `B
 older run. A device without a file system has no `upload` and no `delete`.
 
 The end of a session stops a script that this session started.
+
+## Run a script and save its data
+
+`Run` does all of `assay run` for a program, for example a service:
+
+```python
+from assay_device import Device, Run, telemetry_url
+
+with Device.connect("127.0.0.1") as device:
+    run = Run(
+        device,
+        "dose.lua",
+        "runs/dose-1",
+        values={"volume": 3},
+        telemetry=telemetry_url("127.0.0.1"),
+        on_line=print,
+    )
+    run.start()  # raises if nothing was started
+    while (report := run.wait(timeout=1.0)) is None:
+        pass  # run.stop() and run.abort() can come from any thread
+    print(report.result, report.complete, report.failure)
+```
+
+One `Run` reads the telemetry for both: the recording, and `on_message` for a live view. The
+functions `on_line`, `on_note` and `on_message` run in a thread of the `Run`. A slow one does not
+stop the recording.
 
 ## Another link
 

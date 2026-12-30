@@ -45,7 +45,12 @@ The telemetry has one reader at a time: close the live page before a run.
 | File             | Content                                                        |
 |------------------|----------------------------------------------------------------|
 | `recording.cbor` | All telemetry messages. The live page of the device opens it.  |
-| `run.json`       | Script, values, run and device, start and end time, and result |
+| `script.lua`     | The script file, byte for byte                                 |
+| `run.json`       | Values, run, device and versions, start and end, and result    |
+
+In `run.json`, `values` are the values that you gave. `params` are the values that the script
+used, with its defaults. They come from the telemetry. `run` compares the version of the script
+on the device with your file, before the start and at the end.
 
 The folder and `run.json` exist before the script starts, and stay, also after an error or Ctrl-C.
 `result` is `null` while the run goes on, `not_started` if the script did not start, and `unknown`
@@ -61,9 +66,9 @@ telemetry must come from the same device as the RPC: else `run` starts nothing.
 |------|----------------------------------------------|
 | 0    | The script is done, or the command succeeded |
 | 1    | The script failed                            |
-| 2    | The command line is wrong                    |
+| 2    | The command line or a value in it is wrong   |
 | 3    | The script was stopped                       |
 | 4    | The script was aborted                       |
-| 5    | An error, or the result is unknown           |
+| 5    | Another error, or the result is unknown      |
 | 6    | The values do not fit: `main()` did not run  |
 | 7    | The script is done, the recording not complete |
