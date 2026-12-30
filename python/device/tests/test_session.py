@@ -4,11 +4,13 @@
 
 import inspect
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from assay_device import (
     BadState,
     Busy,
+    CallTimeout,
     Client,
     ConnectionLost,
     DescriptionMismatch,
@@ -197,3 +199,66 @@ def test_scripts(fake, device):
         scripts.stop(run)
     scripts.delete("a")
     assert scripts.list() == []
+
+
+def test_a_timeout_says_if_the_call_was_sent(fake):
+    with Device.connect(fake.address, call_timeout=0.3) as device:
+        fake.delay = 1.5
+        with pytest.raises(CallTimeout) as first:
+            device.heater.set(target=37)
+        assert first.value.sent
+        # The first call is still open, so the next one does not go out.
+        with pytest.raises(CallTimeout) as second:
+            device.heater.state()
+        assert not second.value.sent
+        time.sleep(1.5)
+        assert device.heater.state().target == 37
+        assert fake.calls.count("heater.set") == 1 and fake.calls.count("heater.state") == 1
+
+
+def test_a_lost_device_says_if_the_call_was_sent(fake):
+    with Device.connect(fake.address, reconnect_timeout=0.5, hello_timeout=0.3) as device:
+        fake.silent = True
+        with pytest.raises(ConnectionLost) as first:
+            device.heater.set(target=37)
+        assert first.value.sent
+        with pytest.raises(ConnectionLost) as second:
+            device.heater.set(target=37)
+        assert not second.value.sent
+        fake.silent = False
+
+
+def test_each_thread_learns_that_the_session_is_gone(fake):
+    states = []
+    with Device.connect(fake.address, on_state=states.append) as device:
+        with ThreadPoolExecutor(1) as one, ThreadPoolExecutor(1) as other:
+            one.submit(device.heater.set, target=37).result()
+            other.submit(device.heater.state).result()
+            session = device.client.session
+            fake.cut()
+            wait_for(lambda: "connected" in states)
+            assert device.client.session == session
+            fake.lose_session()
+            wait_for(lambda: "session-lost" in states)
+            assert states.index("disconnected") < states.index("session-lost")
+            for thread in (other, one):
+                with pytest.raises(SessionLost) as error:
+                    thread.submit(device.heater.state).result()
+                assert not error.value.sent
+                thread.submit(device.heater.state).result()
+        with pytest.raises(SessionLost):
+            device.client.call("heater", "state", {}, session=session)
+    assert states[-1] == "closed"
+
+
+def test_a_bad_answer_fails_the_call_and_makes_a_pause(fake, device):
+    fake.bad_answers = 1000
+    start = time.monotonic()
+    for _ in range(2):
+        with pytest.raises(ProtocolError) as error:
+            device.heater.state()
+        assert error.value.sent
+    # No new connection at once again and again
+    assert time.monotonic() - start > 0.9 and len(fake.links) <= 4
+    fake.bad_answers = 0
+    device.heater.state()

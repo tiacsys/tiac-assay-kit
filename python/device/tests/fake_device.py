@@ -222,6 +222,7 @@ class FakeDevice(Server):
         self.calls = []  # "group.method" of each method that ran
         self.drop_answers = 0
         self.malformed_calls = 0
+        self.bad_answers = 0  # results without their fields
         self.silent = False
         self.delay = 0.0  # of heater.set
         self.during_set = None
@@ -348,6 +349,10 @@ class FakeDevice(Server):
             self.malformed_calls -= 1
             link.send(cbor2.dumps([7]))
             self._error(link, None, 1, "Not a message")
+            return
+        if self.bad_answers:
+            self.bad_answers -= 1
+            link.send(cbor2.dumps([3, ident]))
             return
         if self.last_call and self.last_call[0] == ident:
             answer = self.last_call[1]

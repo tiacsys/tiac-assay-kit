@@ -30,12 +30,31 @@ of the library and an error of the device have the same classes, for example `Ou
 A thread of the client sends the signs of life. Thus the session stays while your program does
 other work. An extension module that holds the GIL for some seconds stops this thread.
 
-A broken connection is not an error: the client connects again and continues the session. If it
-cannot connect for some time, a call raises `ConnectionLost`, and the client continues to try.
-If the session is lost, the device stops a script of this session. The library then raises `SessionLost`:
+A broken connection is not an error: the client connects again and continues the session.
 
-* If `sent` is true, nobody knows if the method ran. Read the state of the device first.
-* If `sent` is false, the library did not send the call.
+Three errors can leave a call without a known end. Each one has `sent`:
+
+| Error | Meaning |
+| --- | --- |
+| `SessionLost` | The session ended. The device stops a script of this session. |
+| `ConnectionLost` | The client cannot connect for some time. It continues to try. |
+| `CallTimeout` | The device answers signs of life, but not the call. |
+
+* If `sent` is true, the method can have run, or can still run. Ask the device for its state
+  before you send the call again.
+* If `sent` is false, the call did not go to the device.
+
+After `CallTimeout` the call stays open. The next call waits for its end, and raises `CallTimeout`
+with `sent` false if it does not come.
+
+An answer that does not agree with the contract raises `ProtocolError`. The client waits a short
+time, then connects again.
+
+Each thread that uses the device learns about a lost session: its next call raises `SessionLost`.
+To be sure of the session also in a new thread, keep `device.client.session` and give it to
+`client.call(..., session=number)`. To hear about the connection, give `on_state=function`. It gets
+`"disconnected"`, `"connected"`, `"session-lost"`, `"lost"` or `"closed"`, in the thread of the
+client. It must not call the device.
 
 The device has one session at a time. A second program gets `Refused`.
 

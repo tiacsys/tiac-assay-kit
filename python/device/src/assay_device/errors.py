@@ -9,15 +9,11 @@ class AssayError(Exception):
     """Base class of all errors of this package."""
 
 
-class ConnectionLost(AssayError):
-    """The device does not answer, and the client cannot connect again."""
+class CallError(AssayError):
+    """An error that can leave a call without a known end.
 
-
-class SessionLost(AssayError):
-    """The session ended. The device stops a script of this session.
-
-    "sent" is true if a call was on the way. Then nobody knows if the method ran. Read the state
-    of the device before you send a call again.
+    "sent" is true if the call went to the device. Then the method can have run, or can still run.
+    Ask the device for its state before you send the call again.
     """
 
     def __init__(self, message: str, *, sent: bool = False) -> None:
@@ -25,16 +21,28 @@ class SessionLost(AssayError):
         self.sent = sent
 
 
+class ConnectionLost(CallError):
+    """The device does not answer, and the client cannot connect again."""
+
+
+class SessionLost(CallError):
+    """The session ended. The device stops a script of this session."""
+
+
 class Refused(AssayError):
     """The device or the telemetry has another client."""
 
 
-class ProtocolError(AssayError):
+class ProtocolError(CallError):
     """A message did not agree with the contract, or the versions differ."""
 
 
-class CallTimeout(AssayError):
-    """The device answers signs of life, but not the call."""
+class CallTimeout(CallError):
+    """The device answers signs of life, but not the call.
+
+    With "sent", the call stays open: the next one waits until the device answers or the session
+    ends.
+    """
 
 
 class DescriptionMismatch(AssayError):

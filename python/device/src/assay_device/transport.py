@@ -20,7 +20,8 @@ class Transport(Protocol):
     """A connection that moves complete messages.
 
     A serial line or RPMsg needs a class with these three functions. All raise OSError if the
-    connection is broken. send() and receive() can run in two threads.
+    connection is broken. receive() raises ValueError for data that cannot be a message. send() and
+    receive() can run in two threads.
     """
 
     def send(self, message: bytes) -> None: ...
@@ -56,7 +57,7 @@ class TcpTransport:
             if len(self._buffer) >= 4:
                 (size,) = struct.unpack_from(">I", self._buffer)
                 if size > _LIMIT:
-                    raise OSError(f"A message of {size} bytes is too long")
+                    raise ValueError(f"A message of {size} bytes is too long")
                 if len(self._buffer) >= 4 + size:
                     message = bytes(self._buffer[4 : 4 + size])
                     del self._buffer[: 4 + size]

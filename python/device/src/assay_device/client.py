@@ -18,6 +18,7 @@ from typing import Any
 from . import codec
 from .errors import (
     AssayError,
+    CallError,
     CallTimeout,
     ConnectionLost,
     ProtocolError,
@@ -36,6 +37,8 @@ _ERROR_CLOSED = 4
 
 # Without a message from the device for this number of intervals, the client connects again.
 _SILENT_INTERVALS = 2
+# The pause after a bad answer, so that a faulty device is not asked again and again at once
+_BAD_ANSWER_PAUSE = 1.0
 
 
 @dataclass(frozen=True)
@@ -95,6 +98,7 @@ class _Request:
         self.ident = ident
         self.data = data
         self.sent_at: float | None = None
+        self.attempted = False  # true from the first try to send it
         self.done = threading.Event()
         self.answer: list[Any] = []
         self.error: AssayError | None = None
@@ -108,7 +112,16 @@ class Client:
     """A session with one device.
 
     Create it with a function that opens a transport. The client calls it again after a broken
-    connection. "on_event" runs in the thread of the client. It must not call the device.
+    connection. "on_event" and "on_state" run in the thread of the client. They must not call the
+    device.
+
+    "on_state" tells the state of the connection: "disconnected", "connected" (the same session
+    again), "session-lost" (a new session: the device stopped the script of the old one), "lost"
+    and "closed".
+
+    A thread that made a call learns that its session is gone: its next call raises SessionLost,
+    also if other threads heard of it before. "session" counts the sessions. A program that gives
+    this number to call() is sure that the call runs in that session.
     """
 
     def __init__(
@@ -117,6 +130,7 @@ class Client:
         *,
         name: str = "assay_device",
         on_event: Callable[[Event], None] | None = None,
+        on_state: Callable[[str], None] | None = None,
         hello_timeout: float = 5.0,
         refused_wait: float = 0.0,
         reconnect_timeout: float = 15.0,
@@ -125,6 +139,7 @@ class Client:
         self._connect = connect
         self._name = name
         self._on_event = on_event
+        self._on_state = on_state
         self._hello_timeout = hello_timeout
         self._refused_wait = refused_wait
         self._reconnect_timeout = reconnect_timeout
@@ -137,7 +152,8 @@ class Client:
         self._last_id = 0
         self._last_sent = 0.0
         self._heard = 0.0
-        self._lost_unreported = False
+        self._session_number = 1  # counts the sessions of this client
+        self._seen = threading.local()  # the session of the last call of each thread
         self._lost = False
         self._dead: AssayError | None = None
         self._closing = threading.Event()
@@ -159,6 +175,11 @@ class Client:
     @property
     def claim(self) -> Claim | None:
         return self._claim
+
+    @property
+    def session(self) -> int:
+        """The number of the session: 1 at first, one more after each loss."""
+        return self._session_number
 
     @property
     def connected(self) -> bool:
@@ -219,7 +240,10 @@ class Client:
         with self._state:
             self._drop()
             if self._request is not None and not self._request.done.is_set():
-                self._request.fail(ConnectionLost("The client is closed"))
+                self._request.fail(
+                    ConnectionLost("The client is closed", sent=self._request.attempted)
+                )
+        self._notify("closed")
 
     def __enter__(self) -> Client:
         if self._thread is None:
@@ -229,11 +253,18 @@ class Client:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def call(self, group: str, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
-        """Call a method without a check of the parameters. Return the fields of the result."""
-        answer = self._exchange(lambda i: [codec.CALL, i, group, method, dict(params)])
+    def call(
+        self, group: str, method: str, params: Mapping[str, Any], *, session: int | None = None
+    ) -> dict[str, Any]:
+        """Call a method without a check of the parameters. Return the fields of the result.
+
+        With "session", raise SessionLost if the client has another session now.
+        """
+        answer = self._exchange(
+            lambda i: [codec.CALL, i, group, method, dict(params)], session=session
+        )
         if answer[0] != codec.RESULT:
-            raise ProtocolError("The answer to a call is not a result")
+            raise ProtocolError("The answer to a call is not a result", sent=True)
         fields: dict[str, Any] = answer[2]
         return fields
 
@@ -241,20 +272,27 @@ class Client:
         """Return one item of the description, as the device encodes it."""
         answer = self._exchange(lambda i: [codec.DESCRIBE, i, index])
         if answer[0] != codec.DESCRIPTION:
-            raise ProtocolError("The answer to describe is not a description")
+            raise ProtocolError("The answer to describe is not a description", sent=True)
         content: bytes = answer[2]
         return content
 
     # ---- Calls ----
 
-    def _exchange(self, build: Callable[[int], list[Any]]) -> list[Any]:
+    def _exchange(
+        self, build: Callable[[int], list[Any]], *, session: int | None = None
+    ) -> list[Any]:
         if threading.current_thread() is self._thread:
-            raise AssayError("on_event must not call the device")
+            raise AssayError("on_event and on_state must not call the device")
+        # Taken before the wait for other calls: the session that this thread knows
+        seen = getattr(self._seen, "session", self._session_number)
+        self._seen.session = seen
         with self._call_lock:
             old = self._request
-            # An interrupted call is still on the way. The next one must wait for its answer.
+            # A call with a timeout, or an interrupted one, is still on the way.
             if old is not None and not old.done.wait(self._call_timeout):
-                raise CallTimeout("The device did not answer the call before this one")
+                raise CallTimeout(
+                    "The device did not answer the call before this one. This call was not sent."
+                )
             with self._state:
                 if self._dead is not None:
                     raise self._dead
@@ -262,8 +300,8 @@ class Client:
                     raise ConnectionLost("The device is lost. This call was not sent.")
                 if self._thread is None or self._closing.is_set():
                     raise ConnectionLost("The client is not open")
-                if self._lost_unreported:
-                    self._lost_unreported = False
+                if seen != self._session_number or session not in (None, self._session_number):
+                    self._seen.session = self._session_number
                     raise SessionLost(
                         "The session was lost since the last call. This call was not sent."
                     )
@@ -279,8 +317,18 @@ class Client:
                 self._request = request
                 self._transmit(request)
             if not request.done.wait(self._call_timeout):
-                request.fail(CallTimeout(f"No answer in {self._call_timeout} s"))
+                with self._state:
+                    if not request.done.is_set():
+                        timeout = CallTimeout(
+                            f"No answer in {self._call_timeout} s", sent=request.attempted
+                        )
+                        # A call that was not sent ends here. A sent one stays open.
+                        if not request.attempted:
+                            request.fail(timeout)
+                        raise timeout
             if request.error is not None:
+                if isinstance(request.error, SessionLost):
+                    self._seen.session = self._session_number
                 raise request.error
             if request.answer[0] == codec.ERROR:
                 _, _, code, reason, wrong = request.answer[:5]
@@ -289,7 +337,10 @@ class Client:
 
     def _transmit(self, request: _Request) -> None:
         transport = self._transport
-        if transport is not None and self._send(transport, request.data):
+        if transport is None:
+            return
+        request.attempted = True
+        if self._send(transport, request.data):
             request.sent_at = time.monotonic()
 
     def _send(self, transport: Transport, data: bytes) -> bool:
@@ -347,20 +398,26 @@ class Client:
                     if data is not None:
                         self._heard = time.monotonic()
                         self._handle(codec.decode(data))
-                except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+                except OSError as error:
                     if not self._bye.is_set():
                         _LOG.warning("Connection broken: %s", error)
-                    with self._state:
-                        self._drop()
+                    self._disconnect()
                     if self._bye.is_set():
                         break
+                    continue
+                except (ValueError, KeyError, IndexError, TypeError) as error:
+                    _LOG.warning("Bad answer of the device: %s", error)
+                    self._fail_call(
+                        ProtocolError, f"The answer of the device is not valid: {error}"
+                    )
+                    self._disconnect()
+                    self._closing.wait(_BAD_ANSWER_PAUSE)
                     continue
                 now = time.monotonic()
                 # A method that runs long also causes this. The session continues then.
                 if now - self._heard > hello.interval * _SILENT_INTERVALS:
                     _LOG.info("Nothing from the device, connect again")
-                    with self._state:
-                        self._drop()
+                    self._disconnect()
                     continue
                 with self._state:
                     if self._transport is not transport or self._bye.is_set():
@@ -376,7 +433,7 @@ class Client:
                         self._transmit(request)
         except Exception as error:
             _LOG.exception("The thread of the client stopped")
-            self._die(ConnectionLost(f"The client stopped: {error}"))
+            self._die(ConnectionLost, f"The client stopped: {error}")
 
     def _handle(self, message: list[Any]) -> None:
         kind = message[0]
@@ -385,6 +442,7 @@ class Client:
             with self._state:
                 request = self._request
                 waiting = request is not None and not request.done.is_set()
+                _check_answer(message)
                 if kind == codec.ERROR and ident is None:
                     code, reason = message[2], message[3]
                     if code in (_ERROR_VERSION, _ERROR_REFUSED, _ERROR_CLOSED):
@@ -392,7 +450,7 @@ class Client:
                     # "malformed": the call that waits has failed, also if the last message was
                     # a sign of life. Do not send it again.
                     if code == _ERROR_MALFORMED and request is not None and waiting:
-                        request.fail(ProtocolError(f"The device reports: {reason}"))
+                        request.fail(ProtocolError(f"The device reports: {reason}", sent=True))
                     else:
                         _LOG.error("The device reports: %s", reason)
                 elif request is not None and waiting and ident == request.ident:
@@ -415,11 +473,26 @@ class Client:
             self._transport.close()
             self._transport = None
 
-    def _die(self, error: AssayError) -> None:
+    def _disconnect(self) -> None:
         with self._state:
-            self._dead = error
+            connected = self._transport is not None
             self._drop()
-            self._fail_call(error)
+        if connected and not self._bye.is_set():
+            self._notify("disconnected")
+
+    def _notify(self, state: str) -> None:
+        if self._on_state is not None:
+            try:
+                self._on_state(state)
+            except Exception:
+                _LOG.exception("on_state failed")
+
+    def _die(self, kind: type[CallError], message: str) -> None:
+        with self._state:
+            # For the calls after this one: they were not sent
+            self._dead = kind(message)
+            self._drop()
+            self._fail_call(kind, message)
 
     def _reconnect(self) -> None:
         """Connect again until it works, and tell the user when the device is lost."""
@@ -435,7 +508,7 @@ class Client:
             except Refused as error:
                 reason, pause = str(error), 1.0
             except ProtocolError as error:
-                self._die(error)
+                self._die(ProtocolError, str(error))
                 self._closing.wait()
                 return
             except OSError as error:
@@ -448,15 +521,17 @@ class Client:
             if not self._lost and now >= lost_at:
                 _LOG.warning("The device is lost: %s", reason)
                 self._lost = True
+                self._notify("lost")
             if now >= give_up:
-                self._fail_call(ConnectionLost(f"Cannot connect again: {reason}"))
+                self._fail_call(ConnectionLost, f"Cannot connect again: {reason}")
                 pause = 1.0
             self._closing.wait(pause)
 
-    def _fail_call(self, error: AssayError) -> None:
+    def _fail_call(self, kind: type[CallError], message: str) -> None:
         with self._state:
-            if self._request is not None and not self._request.done.is_set():
-                self._request.fail(error)
+            request = self._request
+            if request is not None and not request.done.is_set():
+                request.fail(kind(message, sent=request.attempted))
 
     def _resume(self, transport: Transport, hello: Hello) -> None:
         with self._state:
@@ -468,11 +543,26 @@ class Client:
             pending = request is not None and not request.done.is_set()
             if not hello.resumed:
                 _LOG.warning("The session was lost, this is a new one")
+                self._session_number += 1
                 if request is not None and pending:
-                    sent = request.sent_at is not None
+                    sent = request.attempted
                     state = "Nobody knows if the method ran." if sent else "It was not sent."
                     request.fail(SessionLost(f"The session was lost. {state}", sent=sent))
-                else:
-                    self._lost_unreported = True
             elif request is not None and pending:
                 self._transmit(request)
+        self._notify("connected" if hello.resumed else "session-lost")
+
+
+def _check_answer(message: list[Any]) -> None:
+    """Raise ValueError if an answer does not have the form of the contract."""
+    kind = message[0]
+    if kind == codec.RESULT:
+        good = len(message) >= 3 and isinstance(message[2], dict)
+    elif kind == codec.DESCRIPTION:
+        good = len(message) >= 3 and isinstance(message[2], bytes)
+    else:
+        good = len(message) >= 4 and isinstance(message[2], int) and isinstance(message[3], str)
+        if good and message[1] is not None:
+            good = len(message) >= 5 and isinstance(message[4], str | None)
+    if not good:
+        raise ValueError(f"A message of kind {kind} has the wrong form")
