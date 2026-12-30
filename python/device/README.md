@@ -1,7 +1,7 @@
 # tiacsys-assay-device
 
-A Python library for an assay device. It calls the methods of the device over the RPC.
-The messages are in `rpc.cddl` of
+A Python library for an assay device. It calls the methods of the device over the RPC and reads
+the telemetry. The messages are in `rpc.cddl` and `telemetry.cddl` of
 [Bridle](https://github.com/tiacsys/bridle). The library is for Python 3.11 or newer.
 
 > [!CAUTION]
@@ -47,6 +47,20 @@ device = Device.connect("127.0.0.1", expect="heater-1.json")
 ```
 
 With `expect`, a device with another description raises `DescriptionMismatch`.
+
+## Read the telemetry
+
+```python
+from assay_device import TelemetryReader, read_recording, telemetry_url
+
+with TelemetryReader(telemetry_url("127.0.0.1")) as reader:
+    message = reader.read(timeout=1.0)  # message.raw and message.body, or None
+for message in read_recording("recording.cbor"):
+    print(message.body)
+```
+
+A gap is visible. The device sends `Lost`, and after a broken connection a new `Hello` comes. The
+class `Recorder` writes all messages to a file in a thread of its own.
 
 ## Another link
 

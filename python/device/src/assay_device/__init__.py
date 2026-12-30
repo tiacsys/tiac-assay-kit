@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 TiaC Systems
 # SPDX-License-Identifier: Apache-2.0
-"""Talk to an assay device over its RPC."""
+"""Talk to an assay device over its RPC, and read its telemetry."""
 
 from .client import Claim, Client, Event, Hello
 from .description import Description, Field, Group, Method, Param
@@ -24,6 +24,7 @@ from .errors import (
     SessionLost,
     TooLarge,
 )
+from .telemetry import Recorder, TelemetryReader, read_recording, telemetry_url
 from .transport import TcpTransport, Transport
 
 __all__ = [
@@ -51,11 +52,15 @@ __all__ = [
     "OutOfRange",
     "Param",
     "ProtocolError",
+    "Recorder",
     "Refused",
     "Result",
     "SessionLost",
     "TcpTransport",
+    "TelemetryReader",
     "TooLarge",
     "Transport",
     "read_description",
+    "read_recording",
+    "telemetry_url",
 ]

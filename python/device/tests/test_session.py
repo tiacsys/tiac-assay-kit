@@ -1,0 +1,172 @@
+# SPDX-FileCopyrightText: 2026 TiaC Systems
+# SPDX-License-Identifier: Apache-2.0
+"""Sessions, faults of the link, and the telemetry."""
+
+import inspect
+import time
+
+import pytest
+from assay_device import (
+    Busy,
+    Client,
+    ConnectionLost,
+    DescriptionMismatch,
+    Device,
+    ProtocolError,
+    Recorder,
+    Refused,
+    SessionLost,
+    TcpTransport,
+    TelemetryReader,
+    read_recording,
+)
+from assay_device.telemetry import Block, Event, Hello
+
+
+@pytest.fixture
+def device(fake):
+    with Device.connect(fake.address) as device:
+        yield device
+
+
+def wait_for(condition, seconds=10.0):
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, "waited too long"
+        time.sleep(0.01)
+
+
+def test_call_and_help(device, capsys):
+    device.heater.set(target=37)
+    assert device.heater.state().target == 37
+    assert "target" in inspect.signature(device.heater.set).parameters
+    device.help("heater.set")
+    assert "[°C]" in capsys.readouterr().out
+    assert "heater" in dir(device)
+    with pytest.raises(AttributeError, match="It has: heater, script"):
+        device.pump  # noqa: B018
+
+
+def test_the_session_stays_without_calls(fake, device):
+    time.sleep(fake.interval * fake.missed / 1000 + 0.3)
+    device.heater.set(target=37)
+    assert fake.count == 1
+
+
+def test_a_lost_answer_is_asked_again(fake, device):
+    fake.drop_answers = 1
+    device.heater.set(target=37)
+    assert fake.calls.count("heater.set") == 1
+
+
+def test_resume_after_a_broken_connection(fake, device):
+    fake.cut()
+    device.heater.set(target=37)
+    assert fake.count == 1 and len(fake.links) >= 2
+
+
+def test_a_long_method_reconnects_and_runs_once(fake, device):
+    fake.delay = 1.0  # more than 2 intervals, less than "missed"
+    device.heater.set(target=37)
+    assert fake.calls.count("heater.set") == 1
+    assert len(fake.links) >= 2 and fake.count == 1
+
+
+def test_a_long_method_and_a_new_session(fake, device):
+    def restart():
+        fake.during_set = None
+        fake.reboot()
+
+    fake.during_set, fake.delay = restart, 0.8
+    with pytest.raises(SessionLost) as raised:
+        device.heater.set(target=37)
+    assert raised.value.sent
+    assert fake.calls.count("heater.set") == 1
+    device.heater.state()
+
+
+def test_a_session_lost_between_calls(fake, device):
+    fake.lose_session()
+    wait_for(lambda: fake.count == 2 and device.client.connected)
+    with pytest.raises(SessionLost) as raised:
+        device.heater.set(target=37)
+    assert not raised.value.sent and "heater.set" not in fake.calls
+    device.heater.set(target=37)
+
+
+def test_malformed_fails_the_open_call(fake, device):
+    fake.malformed_calls = 1
+    with pytest.raises(ProtocolError, match="Not a message"):
+        device.heater.set(target=37)
+    assert "heater.set" not in fake.calls
+    device.heater.state()
+    assert fake.calls == ["heater.state"] and fake.count == 1
+
+
+def test_a_second_client_is_refused(fake, device):
+    with pytest.raises(Refused, match="come back"):
+        Device.connect(fake.address)
+
+
+def test_a_silent_device(fake):
+    fake.interval, fake.missed = 50, 3
+    client = Client(
+        lambda: TcpTransport("127.0.0.1", fake.port), hello_timeout=0.5, reconnect_timeout=0.5
+    )
+    client.open()
+    fake.silent = True
+    with pytest.raises(ConnectionLost):
+        client.call("heater", "state", {})
+    assert client.lost
+    with pytest.raises(ConnectionLost, match="not sent"):
+        client.call("heater", "state", {})
+    # The client continues to connect.
+    fake.silent = False
+    wait_for(lambda: client.connected)
+    assert not client.lost
+    client.close()
+
+
+def test_claim(fake, device):
+    fake.set_claim("script x, run 1")
+    wait_for(lambda: device.claim is not None)
+    with pytest.raises(Busy, match="script x, run 1"):
+        device.heater.set(target=37)
+
+
+def test_another_description(fake, device, tmp_path):
+    device.description.save(tmp_path / "api.json")
+    device.close()
+    with Device.connect(fake.address, expect=tmp_path / "api.json"):
+        pass
+    text = (tmp_path / "api.json").read_text()
+    checksum = device.description.checksum
+    (tmp_path / "old.json").write_text(text.replace(f"{checksum:#010x}", "0x00000001"))
+    with pytest.raises(DescriptionMismatch, match="another firmware"):
+        Device.connect(fake.address, expect=tmp_path / "old.json")
+
+
+def test_recording(fake, tmp_path):
+    reader = TelemetryReader(fake.telemetry.url)
+    reader.open()
+    with pytest.raises(Refused, match="another reader"):
+        TelemetryReader(fake.telemetry.url).open()
+    with (tmp_path / "r.cbor").open("wb") as file:
+        recorder = Recorder(reader, file)
+        recorder.start()
+        wait_for(lambda: recorder.messages == 1 and fake.telemetry.reader)
+        fake.telemetry.event("script", "print", "one", state=False)
+        fake.telemetry.send(bytes.fromhex("860100001903e800440200fcff"))
+        wait_for(lambda: recorder.messages == 3)
+        fake.telemetry.cut()
+        wait_for(lambda: recorder.messages == 4)
+        recorder.stop()
+    bodies = [m.body for m in read_recording(tmp_path / "r.cbor")]
+    assert [type(b) for b in bodies] == [Hello, Event, Block, Hello]
+    assert reader.reconnects == 1
+    samples = bodies[2].samples(bodies[0].groups[0])
+    assert samples == [(0, (1.0,)), (1000, (-2.0,))]
+    assert (
+        b"".join(m.raw for m in read_recording(tmp_path / "r.cbor"))
+        == (tmp_path / "r.cbor").read_bytes()
+    )
