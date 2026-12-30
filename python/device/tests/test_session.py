@@ -6,6 +6,7 @@ import inspect
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import cbor2
 import pytest
 from assay_device import (
     BadState,
@@ -262,3 +263,41 @@ def test_a_bad_answer_fails_the_call_and_makes_a_pause(fake, device):
     assert time.monotonic() - start > 0.9 and len(fake.links) <= 4
     fake.bad_answers = 0
     device.heater.state()
+
+
+def test_the_recorder_goes_on_after_a_break(fake, tmp_path):
+    changes = []
+    reader = TelemetryReader(fake.telemetry.url, on_connection=lambda up, _: changes.append(up))
+    reader.open()
+    with (tmp_path / "recording.cbor").open("wb", buffering=0) as file:
+        recorder = Recorder(reader, file)
+        recorder.start()
+        wait_for(lambda: recorder.messages == 1)
+        fake.telemetry.block_readers(1.0)
+        wait_for(lambda: changes == [False])
+        wait_for(lambda: changes == [False, True])
+        fake.telemetry.block()
+        wait_for(lambda: recorder.messages == 3)
+        recorder.stop()
+    assert reader.reconnects == 1 and recorder.error is None
+
+
+def test_bad_messages_do_not_stop_the_recorder(fake, tmp_path):
+    seen = []
+
+    def fail(message):
+        seen.append(message)
+        raise RuntimeError("fault of the program")
+
+    reader = TelemetryReader(fake.telemetry.url)
+    reader.open()
+    with (tmp_path / "recording.cbor").open("wb", buffering=0) as file:
+        recorder = Recorder(reader, file, fail)
+        recorder.start()
+        wait_for(lambda: len(seen) == 1)
+        fake.telemetry.send(cbor2.dumps([2, 1]))  # an event without its fields
+        fake.telemetry.send(cbor2.dumps([3, 1, 2, None, 7]))  # "lost"
+        wait_for(lambda: len(seen) == 2)
+        recorder.stop()
+    assert recorder.messages == 3 and recorder.unreadable == 1 and recorder.lost == 7
+    assert recorder.error is None

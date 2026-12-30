@@ -79,7 +79,10 @@ for message in read_recording("recording.cbor"):
 ```
 
 A gap is visible. The device sends `Lost`, and after a broken connection a new `Hello` comes. The
-class `Recorder` writes all messages to a file in a thread of its own.
+reader tries to connect again until `close()`; `on_connection` says when it breaks.
+
+The class `Recorder` writes the bytes of all messages to a file in a thread of its own. A message
+that the library cannot read does not stop it.
 
 ## Scripts
 

@@ -12,7 +12,6 @@ import io
 import logging
 import struct
 import threading
-import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -120,7 +119,7 @@ class Message:
 def decode_message(raw: bytes) -> Message:
     try:
         return Message(raw, _body(cbor2.loads(raw)))
-    except (KeyError, TypeError, ValueError, IndexError, cbor2.CBORDecodeError) as error:
+    except Exception as error:
         raise ProtocolError(f"Not a message of the telemetry: {error!r}") from error
 
 
@@ -174,28 +173,36 @@ def telemetry_url(host: str, port: int = DEFAULT_PORT) -> str:
 
 
 class TelemetryReader:
-    """Read the messages. After a broken connection, connect again.
+    """Read the messages. After a broken connection, connect again until close().
 
     The device has one reader at a time. Read all the time: else the device drops data, and
     sends "lost".
+
+    "on_connection" is called in the thread that reads: with False and the reason when the
+    connection breaks, and with True when it is back.
     """
 
-    def __init__(self, url: str, *, reconnect_timeout: float = 15.0) -> None:
+    def __init__(
+        self, url: str, *, on_connection: Callable[[bool, str], None] | None = None
+    ) -> None:
         self.url = url
-        self.reconnect_timeout = reconnect_timeout
+        self.on_connection = on_connection
+        self.connected = False
         self.reconnects = 0
         self._socket: ClientConnection | None = None
-        self._first: Message | None = None
+        self._first: bytes | None = None
         self._closed = threading.Event()
 
     def open(self) -> Hello:
         """Connect and return the hello of the device. read() returns it again."""
         try:
-            self._socket, self._first = self._connect()
+            self._socket, message = self._connect()
         except (OSError, WebSocketException) as error:
             raise ConnectionLost(f"Cannot read the telemetry at {self.url}: {error}") from error
-        assert isinstance(self._first.body, Hello)
-        return self._first.body
+        self._first = message.raw
+        self.connected = True
+        assert isinstance(message.body, Hello)
+        return message.body
 
     def _connect(self) -> tuple[ClientConnection, Message]:
         try:
@@ -230,46 +237,64 @@ class TelemetryReader:
             if code == _CLOSE_TOO_LARGE and error.rcvd:
                 raise ProtocolError(error.rcvd.reason) from error
             raise
-        if isinstance(data, str):
-            raise ProtocolError("The telemetry sent text")
-        return data
+        # The service sends binary messages. Text gives a message that cannot be read.
+        return data.encode() if isinstance(data, str) else data
 
-    def read(self, timeout: float) -> Message | None:
-        """Return the next message, or None after the timeout."""
+    def read_raw(self, timeout: float) -> bytes | None:
+        """Return the bytes of the next message, or None after the timeout.
+
+        While the connection is broken, each call tries to connect again and can return None.
+        """
         if self._first is not None:
-            message, self._first = self._first, None
-            return message
+            data, self._first = self._first, None
+            return data
         if self._socket is None:
-            return self._reconnect()
+            return self._reconnect(timeout)
         try:
-            return decode_message(self._receive(self._socket, timeout))
+            return self._receive(self._socket, timeout)
         except TimeoutError:
             return None
-        except (OSError, WebSocketException) as error:
-            _LOG.warning("The telemetry connection is broken: %s", error)
+        except (OSError, WebSocketException, ProtocolError, Refused) as error:
             self._socket.close()
             self._socket = None
+            self._changed(False, str(error))
             return None
 
-    def _reconnect(self) -> Message:
-        deadline = time.monotonic() + self.reconnect_timeout
-        while not self._closed.is_set():
+    def read(self, timeout: float) -> Message | None:
+        """Return the next message, or None. Raise ProtocolError for one that cannot be read."""
+        data = self.read_raw(timeout)
+        return None if data is None else decode_message(data)
+
+    def _reconnect(self, timeout: float) -> bytes | None:
+        if self._closed.is_set():
+            self._closed.wait(timeout)
+            return None
+        try:
+            self._socket, message = self._connect()
+        except (OSError, WebSocketException, AssayError) as error:
+            _LOG.debug("The telemetry is not back: %s", error)
+            self._closed.wait(min(timeout, 0.2))
+            return None
+        self.reconnects += 1
+        self._changed(True, "")
+        return message.raw
+
+    def _changed(self, connected: bool, reason: str) -> None:
+        self.connected = connected
+        if not connected:
+            _LOG.warning("The telemetry connection is broken: %s", reason)
+        if self.on_connection is not None:
             try:
-                self._socket, message = self._connect()
-            except (OSError, WebSocketException, Refused) as error:
-                if time.monotonic() >= deadline:
-                    raise ConnectionLost(f"The telemetry is lost: {error}") from error
-                self._closed.wait(0.2)
-            else:
-                self.reconnects += 1
-                return message
-        raise ConnectionLost("The reader is closed")
+                self.on_connection(connected, reason)
+            except Exception:
+                _LOG.exception("on_connection failed")
 
     def stop_reconnecting(self) -> None:
         self._closed.set()
 
     def close(self) -> None:
         self._closed.set()
+        self.connected = False
         if self._socket is not None:
             self._socket.close()
             self._socket = None
@@ -284,9 +309,14 @@ class TelemetryReader:
 
 
 class Recorder:
-    """Write the raw messages to a file in a thread of its own.
+    """Write the raw messages to a file in a thread of its own, until stop().
 
-    "on_message" runs in this thread, after the message is in the file.
+    The bytes go into the file first. A message that cannot be read, or an exception in
+    "on_message", does not stop the recording. "on_message" runs in this thread: it must be fast.
+    After an error of the file, "error" is set, nothing more is written, and "on_message" still
+    gets the messages.
+
+    Give a file without buffer (buffering=0), so that a full disk leaves only complete messages.
     """
 
     def __init__(
@@ -294,14 +324,17 @@ class Recorder:
         reader: TelemetryReader,
         file: BinaryIO,
         on_message: Callable[[Message], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> None:
         self.reader = reader
         self.messages = 0
         self.bytes = 0
         self.lost = 0  # dropped items that the device reported
-        self.error: Exception | None = None
+        self.unreadable = 0  # messages in the file that this library cannot read
+        self.error: Exception | None = None  # why the file is not complete
         self._file = file
         self._on_message = on_message
+        self._on_error = on_error
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="assay-telemetry", daemon=True)
 
@@ -312,24 +345,60 @@ class Recorder:
         """Stop the thread and close the reader. The file stays open."""
         self._stop.set()
         self.reader.stop_reconnecting()
-        self._thread.join(10)
+        if self._thread.ident is not None:
+            self._thread.join(15)
         self.reader.close()
 
     def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data = self.reader.read_raw(0.1)
+                if data is not None:
+                    self._take(data)
+            except Exception as error:  # never stop for one message
+                _LOG.exception("Cannot read the telemetry")
+                self._report(f"Cannot read the telemetry: {error}")
+                self._stop.wait(0.2)
+
+    def _take(self, data: bytes) -> None:
+        if self.error is None:
+            self._write(data)
         try:
-            while not self._stop.is_set():
-                message = self.reader.read(0.1)
-                if message is None:
-                    continue
-                self._file.write(message.raw)
-                self._file.flush()
-                self.messages += 1
-                self.bytes += len(message.raw)
-                if isinstance(message.body, Lost):
-                    self.lost += message.body.count
-                if self._on_message is not None:
-                    self._on_message(message)
-        except Exception as error:
-            if not self._stop.is_set():
-                _LOG.error("The recording stopped: %s", error)
-                self.error = error
+            message = decode_message(data)
+        except ProtocolError as error:
+            self.unreadable += 1
+            if self.unreadable == 1:
+                self._report(str(error))
+            return
+        if isinstance(message.body, Lost):
+            self.lost += message.body.count
+        if self._on_message is not None:
+            try:
+                self._on_message(message)
+            except Exception:
+                _LOG.exception("on_message failed")
+
+    def _write(self, data: bytes) -> None:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[self._file.write(view) or 0 :]
+            self._file.flush()
+        except (OSError, ValueError) as error:
+            self.error = error
+            self._report(f"The recording stopped: {error}")
+            try:
+                self._file.truncate(self.bytes)  # no half message at the end
+            except (OSError, ValueError):
+                pass
+            return
+        self.messages += 1
+        self.bytes += len(data)
+
+    def _report(self, text: str) -> None:
+        _LOG.error("%s", text)
+        if self._on_error is not None:
+            try:
+                self._on_error(text)
+            except Exception:
+                _LOG.exception("on_error failed")

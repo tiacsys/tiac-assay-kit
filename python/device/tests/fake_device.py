@@ -174,8 +174,21 @@ class Telemetry:
         if self.reader is not None:
             self._queue.put(data)
 
+    def block(self):
+        self.send(cbor2.dumps([1, 0, self.now(), 1000, 0, bytes(4)]))
+
     def cut(self):
         self._queue.put(None)
+
+    def block_readers(self, seconds):
+        """Refuse each reader for this time, after the one that is there now."""
+
+        def hold():
+            with self._taken:
+                time.sleep(seconds)
+
+        threading.Thread(target=hold, daemon=True).start()
+        self.cut()
 
     def _serve(self, websocket):
         if not self._taken.acquire(timeout=0.5):
@@ -228,6 +241,7 @@ class FakeDevice(Server):
         self.during_set = None
         self.files = {}
         self.has_files = True
+        self.tail_delay = 0.05  # from "end" to the last block of samples, None: it never comes
         self.run = 0
         self.results = {}
         self.running = None
@@ -447,6 +461,8 @@ class FakeDevice(Server):
         return {"target": self.target}
 
     def do_script_begin(self, name, size, crc):
+        if self.running is not None:
+            raise DeviceFault(8, f"script {self.name}, run {self.running}")
         self._upload = (name, size, crc, bytearray())
 
     def do_script_write(self, offset, data):
@@ -487,7 +503,7 @@ class FakeDevice(Server):
             threading.Timer(0.1, self._finish, (self.run, "refused")).start()
         else:
             self.telemetry.event("script", "print", f"hello from {name}", state=False)
-            self.telemetry.send(cbor2.dumps([1, 0, self.telemetry.now(), 1000, 0, bytes(4)]))
+            self.telemetry.block()
             if "wait" not in text and not self.stubborn:
                 result = "failed" if "fail" in text else "done"
                 threading.Timer(0.2, self._finish, (self.run, result)).start()
@@ -506,6 +522,8 @@ class FakeDevice(Server):
                 "duration": 200,
             }
             self.telemetry.event("script", "end", result)
+            if self.tail_delay is not None:
+                threading.Timer(self.tail_delay, self.telemetry.block).start()
 
     def _must_run(self, run):
         if run != self.running:
