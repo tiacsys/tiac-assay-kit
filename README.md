@@ -25,3 +25,9 @@ Run the checks and the tests in the root folder:
 $ uv sync
 $ uv run ruff check && uv run ruff format --check && uv run mypy && uv run pytest
 ```
+
+To test against a real device or `native_sim`, give its address:
+
+```console
+$ ASSAY_TEST_DEVICE=127.0.0.1 uv run pytest
+```

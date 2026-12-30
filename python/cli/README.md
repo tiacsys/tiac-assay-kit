@@ -18,6 +18,10 @@ $ uv run assay stop
 Give `--device` and `--telemetry` before the command, or set `ASSAY_DEVICE` and
 `ASSAY_TELEMETRY`.
 
+Each command is one session. A service of the device can switch things off when a session ends.
+For example, the sample `samples/rpc` of Bridle stops its fan after `assay call fan.set`. To keep
+such a thing on, use the library and keep the `Device` open.
+
 ## run and stop
 
 **`run` and `stop` wait for methods that the device does not have yet** (bridle issue 771). They
