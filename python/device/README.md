@@ -64,8 +64,22 @@ class `Recorder` writes all messages to a file in a thread of its own.
 
 ## Scripts
 
-`Scripts` uploads, starts and stops scripts. **The device does not have these methods yet.** The
-names in `assay_device/scripts.py` are an assumption until bridle issue 771 is done.
+```python
+from assay_device import Scripts
+
+scripts = Scripts(device)
+scripts.upload("dose", Path("dose.lua").read_bytes())
+run = scripts.start("dose", {"volume": 3})
+while (result := scripts.result(run)) is None:
+    time.sleep(0.5)
+print(result.result, result.error)  # "done", "failed", "stopped", "aborted" or "refused"
+```
+
+`start` examines only the number and the length of the values. A wrong name, type or value gives
+the result `refused`. The device keeps only the last results: `result` raises `BadState` for an
+older run. A device without a file system has no `upload` and no `delete`.
+
+The end of a session stops a script that this session started.
 
 ## Another link
 

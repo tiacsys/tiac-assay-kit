@@ -1,14 +1,10 @@
 # SPDX-FileCopyrightText: 2026 TiaC Systems
 # SPDX-License-Identifier: Apache-2.0
-"""Scripts over the RPC.
+"""Scripts over the RPC: the methods of the group "script".
 
-PROVISIONAL: the device does not have these methods yet, see bridle #771. The names and
-parameters here are an assumption, from the upload pattern in bridle/rpc/rpc.h. Only this
-module knows them.
-
-    script.begin(name, size, crc)   script.write(offset, data)   script.finish()
-    script.start(name, values) -> run      script.stop()         script.abort()
-    script.result(run) -> result (no value while it runs), error
+A script runs on the device with a number of its run. The numbers begin again after each start of
+the device, so a run is the number of the start ("boot") and the number of the run. A device
+without a file system runs only the scripts of its firmware: it has no upload and no delete.
 """
 
 from __future__ import annotations
@@ -19,9 +15,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from .device import Device
-from .errors import NotSupported
+from .errors import NotFound, NotSupported
 
-NEEDED = ("begin", "write", "finish", "start", "stop", "abort", "result")
+NEEDED = ("list", "start", "stop", "abort", "status", "result")
+FILE_METHODS = ("begin", "write", "finish", "delete")
 
 # Space in a message for all of a "write" call except the data
 _OVERHEAD = 64
@@ -37,8 +34,31 @@ class RunId:
 
 @dataclass(frozen=True)
 class RunResult:
-    result: str  # "done", "failed", "stopped" or "aborted"
+    """How a run ended.
+
+    "result" is "done", "failed", "stopped", "aborted" or "refused". "refused" means that the
+    values did not fit the script: setup() and main() did not run. teardown() did run.
+    """
+
+    name: str
+    result: str
     error: str | None
+    duration_ms: int
+
+
+@dataclass(frozen=True)
+class Status:
+    """The script that runs, or else the number of the last run."""
+
+    running: bool
+    run: RunId
+    name: str | None
+
+
+@dataclass(frozen=True)
+class ScriptEntry:
+    name: str
+    file: bool  # False: a script of the firmware
 
 
 class Scripts:
@@ -49,7 +69,21 @@ class Scripts:
             names = ", ".join(f"script.{n}" for n in missing)
             raise NotSupported(f"The device cannot run scripts over the RPC: it has no {names}")
 
+    @property
+    def has_files(self) -> bool:
+        """True if the device can receive and delete scripts."""
+        return all(self.device.description.method(f"script.{n}") for n in FILE_METHODS)
+
+    def _need_files(self) -> None:
+        if not self.has_files:
+            raise NotSupported(
+                "The device has no file system for scripts: it can only run the scripts of its "
+                "firmware. Upload and delete need a firmware with CONFIG_SCRIPT_FS."
+            )
+
     def upload(self, name: str, text: bytes) -> None:
+        """Send a script. It replaces one with the same name only if all of it arrives."""
+        self._need_files()
         write = self.device.description.method("script.write")
         assert write is not None
         chunk = self.device.client.hello.size - _OVERHEAD
@@ -61,20 +95,50 @@ class Scripts:
             self.device.call("script.write", offset=offset, data=text[offset : offset + chunk])
         self.device.call("script.finish")
 
-    def start(self, name: str, values: Mapping[str, Any]) -> RunId:
-        boot = self.device.client.hello.boot
-        result = self.device.call("script.start", name=name, values=dict(values))
-        return RunId(boot, result["run"])
+    def delete(self, name: str) -> None:
+        self._need_files()
+        self.device.call("script.delete", name=name)
 
-    def stop(self) -> None:
-        self.device.call("script.stop")
+    def list(self) -> list[ScriptEntry]:
+        """Return the scripts that start() finds."""
+        entries: list[ScriptEntry] = []
+        while True:
+            try:
+                entry = self.device.call("script.list", index=len(entries))
+            except NotFound:
+                return entries
+            entries.append(ScriptEntry(entry["name"], entry["file"]))
 
-    def abort(self) -> None:
-        self.device.call("script.abort")
+    def start(self, name: str, values: Mapping[str, Any] | None = None) -> RunId:
+        """Start a script.
+
+        The device examines only the number and the length of the values. A wrong name, type or
+        value comes later with the result "refused".
+        """
+        result = self.device.call("script.start", name=name, values=dict(values or {}))
+        return RunId(result["boot"], result["run"])
+
+    def stop(self, run: RunId) -> None:
+        """Stop this run, so that its teardown() runs. Raise NotFound if it does not run."""
+        self.device.call("script.stop", run=run.number)
+
+    def abort(self, run: RunId) -> None:
+        """End this run without teardown(). Raise NotFound if it does not run."""
+        self.device.call("script.abort", run=run.number)
+
+    def status(self) -> Status:
+        answer = self.device.call("script.status")
+        return Status(answer["running"], RunId(answer["boot"], answer["run"]), answer["name"])
 
     def result(self, run: RunId) -> RunResult | None:
-        """Return None while the script runs. The run must be of this start of the device."""
+        """Return None while the script runs.
+
+        Raise NotFound for a run that never was, BadState if the device no longer keeps the
+        result, and NotFound if the device started again since the run.
+        """
         answer = self.device.call("script.result", run=run.number)
+        if answer["boot"] != run.boot:
+            raise NotFound("The device started again. This number belongs to another run now.")
         if answer["result"] is None:
             return None
-        return RunResult(answer["result"], answer.get("error"))
+        return RunResult(answer["name"], answer["result"], answer["error"], answer["duration"])

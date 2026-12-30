@@ -69,8 +69,10 @@ def test_a_script_that_fails(assay, tmp_path):
 
 def test_no_run_leaves_no_folder(assay, tmp_path, capsys):
     out = tmp_path / "out"
-    assert assay("run", script(tmp_path, "x"), "a=1", "--out", str(out)) == 5
-    assert "no parameters" in capsys.readouterr().err
+    # The device does not have 17 values.
+    values = [f"a{n}=1" for n in range(17)]
+    assert assay("run", script(tmp_path, "x"), *values, "--out", str(out)) == 5
+    assert "17 values" in capsys.readouterr().err
     assert not out.exists()
 
 
@@ -120,6 +122,35 @@ def test_ctrl_c_stops_and_aborts(fake, tmp_path, text, signals, code):
     assert process.returncode == code
 
 
-def test_stop(assay, fake, capsys):
+def test_refused_values(assay, tmp_path, capsys):
+    assert assay("run", script(tmp_path, "x"), "a=1", "--out", str(tmp_path / "out")) == 6
+    assert "setup() and main() did not run" in capsys.readouterr().err
+    record = json.loads((tmp_path / "out" / "run.json").read_text())
+    assert record["result"] == "refused" and "parameters" in record["error"]
+
+
+def test_a_script_from_elsewhere(assay, fake, tmp_path, capsys):
+    """A script runs already, for example from the shell."""
     assert assay("stop") == 0
-    assert fake.calls == ["script.stop"]
+    assert "No script runs" in capsys.readouterr().err
+    fake.files["shell"] = b"wait"
+    fake.do_script_start("shell")
+    out = tmp_path / "out"
+    assert assay("run", script(tmp_path, "x"), "--out", str(out)) == 5
+    assert "Another script runs: script shell, run 1" in capsys.readouterr().err
+    assert not out.exists()
+    assert assay("stop") == 0
+    assert fake.results[1]["result"] == "stopped"
+
+
+def test_without_telemetry(assay, tmp_path):
+    out = tmp_path / "out"
+    assert assay("run", script(tmp_path, "x"), "--no-telemetry", "--out", str(out)) == 0
+    assert [p.name for p in out.iterdir()] == ["run.json"]
+
+
+def test_without_a_file_system(assay, fake, tmp_path, capsys):
+    fake.has_files = False
+    assert assay("run", script(tmp_path, "x"), "--out", str(tmp_path / "out")) == 5
+    assert "no file system" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()

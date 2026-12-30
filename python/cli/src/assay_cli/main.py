@@ -12,7 +12,15 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from assay_device import AssayError, Device, NoMethod, Refused, Scripts, telemetry_url
+from assay_device import (
+    AssayError,
+    Device,
+    NoMethod,
+    NotFound,
+    Refused,
+    Scripts,
+    telemetry_url,
+)
 from assay_device.transport import split_address
 
 from . import values
@@ -54,6 +62,11 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("values", nargs="*", metavar="name=value", help="parameters of the script")
     run.add_argument("--out", type=Path, required=True, help="folder for the data of this run")
     run.add_argument("--name", help="name of the script on the device")
+    run.add_argument(
+        "--no-telemetry",
+        action="store_true",
+        help="for a firmware without telemetry: no recording and no output of the script",
+    )
 
     stop = commands.add_parser("stop", help="stop the running script")
     stop.add_argument("--abort", action="store_true", help="end it without teardown()")
@@ -87,13 +100,29 @@ def _command(args: argparse.Namespace) -> int:
                 print(f"{item.name} = {'-' if value is None else value}{unit}")
         elif args.command == "run":
             url = args.telemetry or telemetry_url(split_address(args.device)[0])
+            if args.no_telemetry:
+                url = None
             return run_script(device, url, args.script, script_values, args.out, args.name)
         else:
-            scripts = Scripts(device)
-            if args.abort:
-                scripts.abort()
-            else:
-                scripts.stop()
+            return _stop(Scripts(device), args.abort)
+    return 0
+
+
+def _stop(scripts: Scripts, abort: bool) -> int:
+    status = scripts.status()
+    if not status.running:
+        print("No script runs", file=sys.stderr)
+        return 0
+    try:
+        if abort:
+            scripts.abort(status.run)
+        else:
+            scripts.stop(status.run)
+    except NotFound:
+        print(f"Run {status.run.number} ended already", file=sys.stderr)
+        return 0
+    what = "Abort" if abort else "Stop"
+    print(f"{what} of {status.name!r}, run {status.run.number}", file=sys.stderr)
     return 0
 
 

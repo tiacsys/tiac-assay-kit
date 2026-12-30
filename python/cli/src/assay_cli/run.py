@@ -23,9 +23,12 @@ from typing import Any
 from assay_device import (
     AssayError,
     BadParameter,
+    BadState,
+    Busy,
     CallTimeout,
     ConnectionLost,
     Device,
+    NotFound,
     Recorder,
     RunId,
     RunResult,
@@ -39,7 +42,7 @@ RECORDING = "recording.cbor"
 RECORD = "run.json"
 
 # The exit code from the result of the script
-EXIT_CODES = {"done": 0, "failed": 1, "stopped": 3, "aborted": 4}
+EXIT_CODES = {"done": 0, "failed": 1, "stopped": 3, "aborted": 4, "refused": 6}
 EXIT_UNKNOWN = 5
 
 _POLL = 0.3  # seconds between two questions for the result
@@ -161,86 +164,144 @@ def script_name(device: Device, path: Path, name: str | None) -> str:
 
 def run_script(
     device: Device,
-    telemetry_url: str,
+    telemetry_url: str | None,
     path: Path,
     values: dict[str, Any],
     out: Path,
     name: str | None = None,
 ) -> int:
-    """Upload, start, follow and save. Return the exit code."""
+    """Upload, start, follow and save. Return the exit code.
+
+    Without "telemetry_url" there is no recording and no output of the script.
+    """
     scripts = Scripts(device)
     text = path.read_bytes()
+    if not text:
+        raise AssayError(f"The script {path} is empty")
     name = script_name(device, path, name)
     if (out / RECORD).exists() or (out / RECORDING).exists():
         raise AssayError(f"{out} already has a run. Use another folder.")
 
-    reader = TelemetryReader(telemetry_url)
-    reader.open()
+    reader = None
+    if telemetry_url is not None:
+        reader = TelemetryReader(telemetry_url)
+        try:
+            reader.open()
+        except ConnectionLost as error:
+            raise ConnectionLost(
+                f"{error}. For a firmware without telemetry, use --no-telemetry."
+            ) from error
     created = not out.exists()
-    keep = False  # the script ran, or nobody knows
     follower = _Follower()
+    outcome = _Outcome()
+    recorder = None
     try:
         out.mkdir(parents=True, exist_ok=True)
-        with (out / RECORDING).open("xb") as file:
-            recorder = Recorder(reader, file, follower.message)
-            recorder.start()
-            try:
-                with _interrupts() as interrupts:
-                    scripts.upload(name, text)
-                    if interrupts.count:
-                        raise KeyboardInterrupt
-                    start_time = _now()
-                    try:
-                        run = scripts.start(name, values)
-                    except (CallTimeout, ConnectionLost, SessionLost) as error:
-                        if not isinstance(error, SessionLost) or error.sent:
-                            keep = True
-                            record = _new_record(device, path, name, text, values, start_time)
-                            record["result"] = "unknown"
-                            record["error"] = f"Nobody knows if the script started: {error}"
-                            _write_record(out / RECORD, record)
-                        raise
-                    keep = True
-                    follower.follow(run.number)
-                    record = _new_record(device, path, name, text, values, start_time)
-                    record["run"] = {"boot": run.boot, "number": run.number}
-                    _write_record(out / RECORD, record)
-                    print(f"Run {run.number} of {name!r} started", file=sys.stderr)
-                    result, note = _follow(scripts, run, interrupts)
-                if result is not None and recorder.error is None:
-                    follower.ended.wait(_END_WAIT)
-            finally:
-                recorder.stop()
+        if reader is None:
+            _run(scripts, path, name, text, values, out, outcome, follower)
+        else:
+            with (out / RECORDING).open("xb") as file:
+                recorder = Recorder(reader, file, follower.message)
+                recorder.start()
+                try:
+                    _run(scripts, path, name, text, values, out, outcome, follower)
+                    if outcome.result is not None and recorder.error is None:
+                        follower.ended.wait(_END_WAIT)
+                finally:
+                    recorder.stop()
     finally:
-        reader.close()
-        if not keep:
+        if reader is not None:
+            reader.close()
+        if outcome.record is None:
             # Nothing ran: leave no folder that looks like a run.
             (out / RECORDING).unlink(missing_ok=True)
             if created and out.exists() and not any(out.iterdir()):
                 out.rmdir()
 
-    has_end = follower.ended.is_set()
+    record, result, run = outcome.record, outcome.result, outcome.run
+    assert record is not None and run is not None
     record["end"] = _now()
     record["result"] = result.result if result else "unknown"
-    record["error"] = result.error if result else note
-    record["device"]["telemetry_boot"] = follower.boot
-    record["device_time_us"] = {"start": follower.times[0], "end": follower.times[1]}
-    record["recording"] = {
-        "file": RECORDING,
-        "messages": recorder.messages,
-        "bytes": recorder.bytes,
-        "lost": recorder.lost,
-        "reconnects": reader.reconnects,
-        "has_end": has_end,
-        "error": str(recorder.error) if recorder.error else None,
-    }
+    record["error"] = result.error if result else outcome.note
+    record["duration_ms"] = result.duration_ms if result else None
+    record["session_lost"] = outcome.session_lost
+    complete = True
+    if recorder is not None and reader is not None:
+        complete = follower.ended.is_set() and not recorder.lost and not reader.reconnects
+        complete = complete and recorder.error is None
+        record["device"]["telemetry_boot"] = follower.boot
+        record["device_time_us"] = {"start": follower.times[0], "end": follower.times[1]}
+        record["recording"] = {
+            "file": RECORDING,
+            "messages": recorder.messages,
+            "bytes": recorder.bytes,
+            "lost": recorder.lost,
+            "reconnects": reader.reconnects,
+            "has_end": follower.ended.is_set(),
+            "error": str(recorder.error) if recorder.error else None,
+        }
     _write_record(out / RECORD, record)
 
-    why = f": {record['error']}" if record["error"] else ""
-    print(f"Run {run.number}: {record['result']}{why}", file=sys.stderr)
-    if not has_end or recorder.lost or reader.reconnects or recorder.error:
+    if record["result"] == "refused":
+        print(f"Run {run.number}: refused, setup() and main() did not run.", file=sys.stderr)
+        print(f"The values do not fit: {record['error']}", file=sys.stderr)
+    else:
+        why = f": {record['error']}" if record["error"] else ""
+        print(f"Run {run.number}: {record['result']}{why}", file=sys.stderr)
+    if not complete:
         print(f"The recording has gaps or no end, see {out / RECORD}", file=sys.stderr)
+    if follower.boot not in (None, run.boot):
+        print("The telemetry comes from another start of a device than the run", file=sys.stderr)
     return EXIT_CODES.get(record["result"], EXIT_UNKNOWN)
+
+
+@dataclass
+class _Outcome:
+    record: dict[str, Any] | None = None  # None: nothing ran
+    run: RunId | None = None
+    result: RunResult | None = None
+    note: str | None = None  # why the result is unknown
+    session_lost: bool = False
+
+
+def _run(
+    scripts: Scripts,
+    path: Path,
+    name: str,
+    text: bytes,
+    values: dict[str, Any],
+    out: Path,
+    outcome: _Outcome,
+    follower: _Follower,
+) -> None:
+    """Upload, start and wait for the result."""
+    with _interrupts() as interrupts:
+        try:
+            scripts.upload(name, text)
+            if interrupts.count:
+                raise KeyboardInterrupt
+            start = _now()
+            try:
+                run = scripts.start(name, values)
+            except (CallTimeout, ConnectionLost, SessionLost) as error:
+                if not isinstance(error, SessionLost) or error.sent:
+                    record = _new_record(scripts.device, path, name, text, values, start)
+                    record["result"] = "unknown"
+                    record["error"] = f"Nobody knows if the script started: {error}"
+                    outcome.record = record
+                    _write_record(out / RECORD, record)
+                raise
+        except Busy as error:
+            raise Busy(
+                f"Another script runs: {error.reason}. To end it, use: assay stop", code=error.code
+            ) from error
+        outcome.run = run
+        outcome.record = _new_record(scripts.device, path, name, text, values, start)
+        outcome.record["run"] = {"boot": run.boot, "number": run.number}
+        _write_record(out / RECORD, outcome.record)
+        print(f"Run {run.number} of {name!r} started", file=sys.stderr)
+        follower.follow(run.number)  # prints the lines that are there already
+        _follow(scripts, run, interrupts, outcome)
 
 
 def _new_record(
@@ -270,31 +331,42 @@ def _new_record(
     }
 
 
-def _follow(
-    scripts: Scripts, run: RunId, interrupts: _Interrupts
-) -> tuple[RunResult | None, str | None]:
-    """Wait for the result. Return it, or None and the reason why it is unknown."""
+def _follow(scripts: Scripts, run: RunId, interrupts: _Interrupts, outcome: _Outcome) -> None:
+    """Wait for the result. Without one, set the reason why it is unknown."""
     handled = 0
     try:
         while True:
             try:
                 if scripts.device.client.hello.boot != run.boot:
-                    return None, "The device started again during the run"
+                    outcome.note = "The device started again during the run"
+                    return
                 if interrupts.count > handled:
                     handled = interrupts.count
-                    if handled == 1:
-                        print("Stop the script", file=sys.stderr)
-                        scripts.stop()
-                    else:
-                        print("Abort the script", file=sys.stderr)
-                        scripts.abort()
-                result = scripts.result(run)
-                if result is not None:
-                    return result, None
-            except SessionLost as error:
-                print(f"{error} The device stops the script.", file=sys.stderr)
+                    what, end = "Stop", scripts.stop
+                    if handled > 1:
+                        what, end = "Abort", scripts.abort
+                    print(f"{what} the script", file=sys.stderr)
+                    try:
+                        end(run)
+                    except NotFound:
+                        pass  # It ended already: the result says how.
+                outcome.result = scripts.result(run)
+                if outcome.result is not None:
+                    return
+            except SessionLost:
+                outcome.session_lost = True
+                # After a new start of the device, the note says what happened.
+                if scripts.device.client.hello.boot == run.boot:
+                    print(
+                        "The session with the device was lost, so the device stops the script.",
+                        file=sys.stderr,
+                    )
+            except (BadState, NotFound) as error:
+                outcome.note = error.reason
+                return
             except AssayError as error:
-                return None, str(error)
+                outcome.note = str(error)
+                return
             time.sleep(_POLL)
     except KeyboardInterrupt:
-        return None, "Interrupted by the user"
+        outcome.note = "Interrupted by the user"

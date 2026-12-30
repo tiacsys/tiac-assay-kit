@@ -226,6 +226,7 @@ class FakeDevice(Server):
         self.delay = 0.0  # of heater.set
         self.during_set = None
         self.files = {}
+        self.has_files = True
         self.run = 0
         self.results = {}
         self.running = None
@@ -376,11 +377,7 @@ class FakeDevice(Server):
             return {**item, "params": list(params), "result": list(result)}
 
         name = _param("name", "text", min=1, max=15)
-        return [
-            {"group": "heater", "help": "Keeps the block at a temperature"},
-            method("set", "controls", [_param("target", "f32", unit="°C", min=4.0, max=95.0)]),
-            method("state", "reads", result=[_param("target", "f32", unit="°C")]),
-            {"group": "script", "help": "Runs scripts"},
+        files = [
             method("begin", "controls", [name, _param("size", "u32"), _param("crc", "u32")]),
             method(
                 "write",
@@ -388,21 +385,50 @@ class FakeDevice(Server):
                 [_param("offset", "u32"), _param("data", "bytes", min=1, max=64)],
             ),
             method("finish", "controls"),
+            method("delete", "controls", [name]),
+        ]
+        return [
+            {"group": "heater", "help": "Keeps the block at a temperature"},
+            method("set", "controls", [_param("target", "f32", unit="°C", min=4.0, max=95.0)]),
+            method("state", "reads", result=[_param("target", "f32", unit="°C")]),
+            {"group": "script", "help": "Runs scripts"},
+            method(
+                "list",
+                "reads",
+                [_param("index", "u32")],
+                [_param("name", "text"), _param("file", "bool")],
+            ),
             method(
                 "start",
                 "controls",
-                [name, _param("values", "values", default={})],
-                [_param("run", "u32")],
+                [name, _param("values", "values", default={}, min=0, max=16)],
+                [_param("run", "u32"), _param("boot", "i64")],
             ),
-            method("stop", "always"),
-            method("abort", "always"),
+            method("stop", "always", [_param("run", "u32")]),
+            method("abort", "always", [_param("run", "u32")]),
+            method(
+                "status",
+                "reads",
+                result=[
+                    _param("running", "bool"),
+                    _param("run", "u32"),
+                    _param("boot", "i64"),
+                    _param("name", "text"),
+                ],
+            ),
             method(
                 "result",
                 "reads",
                 [_param("run", "u32")],
-                [_param("result", "text"), _param("error", "text")],
+                [
+                    _param("name", "text"),
+                    _param("result", "text"),
+                    _param("error", "text"),
+                    _param("duration", "u32"),
+                    _param("boot", "i64"),
+                ],
             ),
-        ]
+        ] + (files if self.has_files else [])
 
     target = None
 
@@ -429,51 +455,80 @@ class FakeDevice(Server):
             raise DeviceFault(10, "The script is not complete")
         self.files[name] = bytes(data)
 
+    def do_script_delete(self, name):
+        if self.files.pop(name, None) is None:
+            raise DeviceFault(9, f"there is no script {name}", "name")
+
+    def do_script_list(self, index):
+        names = sorted(self.files)
+        if index >= len(names):
+            raise DeviceFault(9, f"there are {len(names)} scripts", "index")
+        return {"name": names[index], "file": True}
+
     def do_script_start(self, name, values=None):
         if self.running is not None:
-            raise DeviceFault(8, f"script {name}, run {self.running}")
+            raise DeviceFault(8, f"script {self.name}, run {self.running}")
         if name not in self.files:
-            raise DeviceFault(9, f"There is no script {name}", "name")
+            raise DeviceFault(9, f"there is no script {name}", "name")
         text = self.files[name].decode()
-        if values and "params" not in text:
-            raise DeviceFault(6, "The script has no parameters", "values")
         self.run += 1
-        self.running = self.run
+        self.running, self.name = self.run, name
         self.values = values
         self.telemetry.event("script", "end", None)
         self.telemetry.event("script", "run", self.run)
         self.telemetry.event("script", "start", name)
-        self.telemetry.event("script", "print", f"hello from {name}", state=False)
-        self.telemetry.send(cbor2.dumps([1, 0, self.telemetry.now(), 1000, 0, bytes(4)]))
         self.stubborn = "stubborn" in text
-        if "wait" not in text and not self.stubborn:
-            result = "failed" if "fail" in text else "done"
-            threading.Timer(0.2, self._finish, (self.run, result)).start()
-        return {"run": self.run}
+        if values and "params" not in text:
+            threading.Timer(0.1, self._finish, (self.run, "refused")).start()
+        else:
+            self.telemetry.event("script", "print", f"hello from {name}", state=False)
+            self.telemetry.send(cbor2.dumps([1, 0, self.telemetry.now(), 1000, 0, bytes(4)]))
+            if "wait" not in text and not self.stubborn:
+                result = "failed" if "fail" in text else "done"
+                threading.Timer(0.2, self._finish, (self.run, result)).start()
+        return {"run": self.run, "boot": self.boot}
 
     def _finish(self, run, result):
         with self._lock:
             if self.running != run:
                 return
             self.running = None
-            error = "boom" if result == "failed" else None
-            self.results[run] = {"result": result, "error": error}
+            error = {"failed": "boom", "refused": "the script has no parameters"}.get(result)
+            self.results[run] = {
+                "name": self.name,
+                "result": result,
+                "error": error,
+                "duration": 200,
+            }
             self.telemetry.event("script", "end", result)
 
-    def do_script_stop(self):
-        if self.running is not None and not self.stubborn:
-            self._finish(self.running, "stopped")
+    def _must_run(self, run):
+        if run != self.running:
+            raise DeviceFault(9, f"run {run} does not run", "run")
 
-    def do_script_abort(self):
-        if self.running is not None:
-            self._finish(self.running, "aborted")
+    def do_script_stop(self, run):
+        self._must_run(run)
+        if not self.stubborn:
+            self._finish(run, "stopped")
+
+    def do_script_abort(self, run):
+        self._must_run(run)
+        self._finish(run, "aborted")
+
+    def do_script_status(self):
+        running = self.running is not None
+        name = self.name if running else None
+        return {"running": running, "run": self.run, "boot": self.boot, "name": name}
 
     def do_script_result(self, run):
+        if run > self.run:
+            raise DeviceFault(9, f"there is no run {run}", "run")
         if run == self.running:
-            return {"result": None, "error": None}
-        if run not in self.results:
-            raise DeviceFault(9, f"There is no run {run}", "run")
-        return self.results[run]
+            empty = {"result": None, "error": None, "duration": 0}
+            return {"name": self.name, **empty, "boot": self.boot}
+        if run not in self.results or run <= self.run - 4:
+            raise DeviceFault(10, f"the result of run {run} is not kept any more", "run")
+        return {**self.results[run], "boot": self.boot}
 
     def close(self):
         self._end.set()

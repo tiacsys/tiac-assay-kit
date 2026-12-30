@@ -24,11 +24,12 @@ such a thing on, use the library and keep the `Device` open.
 
 ## run and stop
 
-**`run` and `stop` wait for methods that the device does not have yet** (bridle issue 771). They
-are tested only with a device in Python.
-
 `run` uploads the script, starts it with the values and shows its output. A value is `true`,
 `false`, a number or a text. Write `'label="3"'` for a text that looks like a number.
+
+A run whose values do not fit the script is `refused`: `setup()` and `main()` do not run.
+**`teardown()` runs**, with the default values. `run.json` has the reason. Add `--no-telemetry` for a firmware without telemetry. Then there is no recording and
+no output of the script.
 
 Press Ctrl-C to stop the script, and a second time to abort it. A third Ctrl-C ends `assay`.
 
@@ -55,4 +56,5 @@ The telemetry has one reader at a time: close the live page before a run.
 | 2    | The command line is wrong                    |
 | 3    | The script was stopped                       |
 | 4    | The script was aborted                       |
-| 5    | An error: the result is unknown              |
+| 5    | An error, or the result is unknown           |
+| 6    | The values do not fit: `main()` did not run  |

@@ -7,14 +7,18 @@ import time
 
 import pytest
 from assay_device import (
+    BadState,
     Busy,
     Client,
     ConnectionLost,
     DescriptionMismatch,
     Device,
+    NotFound,
     ProtocolError,
     Recorder,
     Refused,
+    RunId,
+    Scripts,
     SessionLost,
     TcpTransport,
     TelemetryReader,
@@ -170,3 +174,26 @@ def test_recording(fake, tmp_path):
         b"".join(m.raw for m in read_recording(tmp_path / "r.cbor"))
         == (tmp_path / "r.cbor").read_bytes()
     )
+
+
+def test_scripts(fake, device):
+    scripts = Scripts(device)
+    assert scripts.list() == []
+    scripts.upload("a", b"done " * 100)
+    assert [(e.name, e.file) for e in scripts.list()] == [("a", True)]
+    first = scripts.start("a")
+    wait_for(lambda: scripts.result(first) is not None)
+    assert scripts.result(first).result == "done"
+    for _ in range(4):
+        run = scripts.start("a")
+        wait_for(lambda: not scripts.status().running)
+    with pytest.raises(BadState):
+        scripts.result(first)
+    with pytest.raises(NotFound):
+        scripts.result(RunId(run.boot, run.number + 1))
+    with pytest.raises(NotFound):
+        scripts.result(RunId(run.boot + 1, run.number))
+    with pytest.raises(NotFound):
+        scripts.stop(run)
+    scripts.delete("a")
+    assert scripts.list() == []

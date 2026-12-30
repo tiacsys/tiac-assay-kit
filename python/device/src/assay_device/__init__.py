@@ -24,7 +24,7 @@ from .errors import (
     SessionLost,
     TooLarge,
 )
-from .scripts import RunId, RunResult, Scripts
+from .scripts import RunId, RunResult, ScriptEntry, Scripts, Status
 from .telemetry import Recorder, TelemetryReader, read_recording, telemetry_url
 from .transport import TcpTransport, Transport
 
@@ -58,7 +58,9 @@ __all__ = [
     "Result",
     "RunId",
     "RunResult",
+    "ScriptEntry",
     "Scripts",
+    "Status",
     "SessionLost",
     "TcpTransport",
     "TelemetryReader",
