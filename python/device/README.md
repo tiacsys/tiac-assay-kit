@@ -1,0 +1,60 @@
+# tiacsys-assay-device
+
+A Python library for an assay device. It calls the methods of the device over the RPC.
+The messages are in `rpc.cddl` of
+[Bridle](https://github.com/tiacsys/bridle). The library is for Python 3.11 or newer.
+
+> [!CAUTION]
+> The disclaimer in the [README of the kit](../../README.md) applies: this is not a medical device.
+
+## Call methods
+
+```python
+from assay_device import Device
+
+with Device.connect("127.0.0.1") as device:  # "host" or "host:port", default port 8081
+    device.help()  # all methods with units and limits
+    device.heater.set(target=37)
+    print(device.heater.state().temperature)
+```
+
+The library builds `device.heater.set` from the description that the device sends. It generates no
+code. In a notebook, use Tab to complete a name and `?` to read its help.
+
+Before it sends a call, the library examines the type and the limits of each parameter. An error
+of the library and an error of the device have the same classes, for example `OutOfRange` or
+`Busy`. Each one has `code`, `reason` and `parameter`. All errors are subclasses of `AssayError`.
+
+## The session
+
+A thread of the client sends the signs of life. Thus the session stays while your program does
+other work. An extension module that holds the GIL for some seconds stops this thread.
+
+A broken connection is not an error: the client connects again and continues the session. If it
+cannot connect for some time, a call raises `ConnectionLost`, and the client continues to try.
+If the session is lost, the device stops a script of this session. The library then raises `SessionLost`:
+
+* If `sent` is true, nobody knows if the method ran. Read the state of the device first.
+* If `sent` is false, the library did not send the call.
+
+The device has one session at a time. A second program gets `Refused`.
+
+## Keep the description
+
+```python
+device.description.save("heater-1.json")  # one file for each firmware
+device = Device.connect("127.0.0.1", expect="heater-1.json")
+```
+
+With `expect`, a device with another description raises `DescriptionMismatch`.
+
+## Another link
+
+`Client` needs a function that returns a `Transport`: `send()`, `receive()` and `close()` for
+complete messages. `TcpTransport` is the only one now.
+
+## Threads, not asyncio
+
+The calls block, and one thread of the client does the work on the link. In a notebook, a cell
+that runs long blocks an asyncio event loop. The signs of life then stop and the session is lost.
+A thread does not have this problem. A web service with asyncio can use `asyncio.to_thread`.
