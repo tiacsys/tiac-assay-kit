@@ -9,9 +9,10 @@ members = ["python/*"]
 
 [tool.uv.sources]
 tiacsys-assay-device = { workspace = true }
+tiacsys-assay-cli = { workspace = true }
 
 [dependency-groups]
-dev = ["mypy", "pytest", "ruff", "tiacsys-assay-device"]
+dev = ["mypy", "pytest", "ruff", "tiacsys-assay-cli", "tiacsys-assay-device"]
 
 [tool.ruff]
 line-length = 100
@@ -21,7 +22,7 @@ extend-exclude = ["web"]
 select = ["B", "E", "F", "I", "UP", "W"]
 
 [tool.mypy]
-files = ["python/device/src"]
+files = ["python/device/src", "python/cli/src"]
 python_version = "3.11"
 strict = true
 

@@ -62,6 +62,11 @@ for message in read_recording("recording.cbor"):
 A gap is visible. The device sends `Lost`, and after a broken connection a new `Hello` comes. The
 class `Recorder` writes all messages to a file in a thread of its own.
 
+## Scripts
+
+`Scripts` uploads, starts and stops scripts. **The device does not have these methods yet.** The
+names in `assay_device/scripts.py` are an assumption until bridle issue 771 is done.
+
 ## Another link
 
 `Client` needs a function that returns a `Transport`: `send()`, `receive()` and `close()` for

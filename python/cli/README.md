@@ -1,0 +1,54 @@
+# tiacsys-assay-cli
+
+The command `assay`: work with an assay device from the command line.
+
+> [!CAUTION]
+> The disclaimer in the [README of the kit](../../README.md) applies: this is not a medical device.
+
+In the root folder of the kit:
+
+```console
+$ uv sync
+$ uv run assay --device 127.0.0.1 methods
+$ uv run assay call heater.set target=37
+$ uv run assay run dose.lua volume=3 --out runs/dose-1
+$ uv run assay stop
+```
+
+Give `--device` and `--telemetry` before the command, or set `ASSAY_DEVICE` and
+`ASSAY_TELEMETRY`.
+
+## run and stop
+
+**`run` and `stop` wait for methods that the device does not have yet** (bridle issue 771). They
+are tested only with a device in Python.
+
+`run` uploads the script, starts it with the values and shows its output. A value is `true`,
+`false`, a number or a text. Write `'label="3"'` for a text that looks like a number.
+
+Press Ctrl-C to stop the script, and a second time to abort it. A third Ctrl-C ends `assay`.
+
+The device has one session at a time. Thus `assay stop` gets "refused" while `assay run` waits for
+its script. Use it for a script that another program left, for example from the shell.
+
+The telemetry has one reader at a time: close the live page before a run.
+
+## The data of a run
+
+`--out` names a folder for one run. `run` never writes over the data of a run.
+
+| File             | Content                                                        |
+|------------------|----------------------------------------------------------------|
+| `recording.cbor` | All telemetry messages. The live page of the device opens it.  |
+| `run.json`       | Script, values, run and device, start and end time, and result |
+
+## Exit codes
+
+| Code | Meaning                                      |
+|------|----------------------------------------------|
+| 0    | The script is done, or the command succeeded |
+| 1    | The script failed                            |
+| 2    | The command line is wrong                    |
+| 3    | The script was stopped                       |
+| 4    | The script was aborted                       |
+| 5    | An error: the result is unknown              |

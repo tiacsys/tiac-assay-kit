@@ -13,3 +13,15 @@ them, and store the data.
 
 * `python/`: Python packages, one [uv](https://docs.astral.sh/uv/) workspace
 * `web/`: npm projects, one npm workspace. The web IDE is in [`web/ide`](web/ide/README.md).
+
+| Package                              | Content                                   |
+|--------------------------------------|-------------------------------------------|
+| [`python/device`](python/device)     | Library: RPC client and telemetry reader  |
+| [`python/cli`](python/cli)           | Command `assay`: run a script, save data  |
+
+Run the checks and the tests in the root folder:
+
+```console
+$ uv sync
+$ uv run ruff check && uv run ruff format --check && uv run mypy && uv run pytest
+```
