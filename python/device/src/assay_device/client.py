@@ -518,6 +518,7 @@ class Client:
             self._dead = kind(message)
             self._drop()
             self._fail_call(kind, message)
+        self._notify("lost")  # the client does not connect again
 
     def _reconnect(self) -> None:
         """Connect again until it works, and tell the user when the device is lost."""

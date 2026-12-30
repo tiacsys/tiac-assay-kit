@@ -241,6 +241,8 @@ class FakeDevice(Server):
         self.during_set = None
         self.files = {}
         self.has_files = True
+        self.alives = 0  # signs of life
+        self.byes = 0
         self.full = False  # no space for a script
         self.no_result = False  # script.result fails, the script goes on
         self.opens = 0
@@ -324,8 +326,10 @@ class FakeDevice(Server):
             self._error(link, None, 4, "Send open first")
             link.close()
         elif kind == 7:
+            self.alives += 1
             link.send(cbor2.dumps([7]))
         elif kind == 8:
+            self.byes += 1
             link.send(cbor2.dumps([8]))
             self._end_session()
             link.close()

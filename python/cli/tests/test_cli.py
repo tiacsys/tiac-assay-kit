@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 TiaC Systems
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import errno
 import json
 import os
@@ -13,9 +14,9 @@ import zlib
 
 import cbor2
 import pytest
-from assay_cli.main import main
+from assay_cli.main import _parse, main
 from assay_device import Device, Run, Scripts, read_recording
-from fake_device import DeviceFault
+from fake_device import DeviceFault, FakeDevice
 
 
 @pytest.fixture
@@ -537,3 +538,98 @@ def test_params_of_this_run_only(assay, fake, tmp_path):
 def test_a_wrong_device_address(capsys, address):
     assert main(["--device", address, "methods"]) == 2
     assert "host:port" in capsys.readouterr().err
+
+
+@contextlib.contextmanager
+def kept_open(fake, *call):
+    """Run "assay call --keep-open", and give the process when the connection stays open."""
+    command = [sys.executable, "-m", "assay_cli.main", "--device", fake.address]
+    command += ["call", "--keep-open", *(call or ["heater.set", "target=37"])]
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=os.environ
+    )
+    try:
+        assert "stays open" in process.stderr.readline()
+        yield process
+    finally:
+        process.kill()
+        process.communicate()
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_keep_open_until_a_signal(fake, number):
+    fake.target = 40.0
+    with kept_open(fake, "heater.state") as process:
+        assert process.stdout.readline() == "target = 40.0 °C\n"  # it is there at once
+        alives = fake.alives
+        # Longer than the device waits for a sign of life
+        time.sleep(fake.interval * fake.missed / 1000 + 0.5)
+        assert process.poll() is None and fake.session and fake.alives > alives
+        assert fake.count == 1 and fake.byes == 0
+        process.send_signal(number)
+        output, errors = process.communicate(timeout=30)
+    assert process.returncode == 0 and fake.byes == 1 and fake.session is None
+    assert output == "" and errors == ""
+
+
+def refuse_and_cut(fake):
+    fake.refuse_until = time.monotonic() + 60
+    fake.cut()
+
+
+def restart(fake):
+    fake.reboot()
+    fake.cut_all()
+
+
+def bad_hello(fake):
+    fake._open = lambda link, keys: link.send(cbor2.dumps([1]))
+    fake.cut()
+
+
+@pytest.mark.parametrize("loss", [FakeDevice.lose_session, restart, refuse_and_cut, bad_hello])
+def test_keep_open_ends_when_the_connection_is_lost(fake, loss):
+    with kept_open(fake) as process:
+        loss(fake)
+        _, errors = process.communicate(timeout=30)
+    assert process.returncode == 5
+    assert "connection to the device is lost" in errors and "switched off" in errors
+    assert "Traceback" not in errors
+
+
+def test_keep_open_stays_after_a_short_break(fake):
+    with kept_open(fake) as process:
+        fake.cut()
+        time.sleep(1.0)
+        assert process.poll() is None and fake.count == 1
+        process.send_signal(signal.SIGINT)
+        process.communicate(timeout=30)
+    assert process.returncode == 0 and fake.byes == 1
+
+
+def test_keep_open_does_not_wait_after_a_failed_call(assay, fake, capsys):
+    assert assay("call", "--keep-open", "heater.set", "target=200") == 2
+    fake.set_claim("a script")
+    assert assay("call", "--keep-open", "heater.set", "target=37") == 5
+    assert "stays open" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        ["--keep-open", "heater.set", "target=37"],
+        ["heater.set", "--keep-open", "target=37"],
+        ["heater.set", "target=37", "--keep-open"],
+    ],
+)
+def test_keep_open_at_each_place(call):
+    args = _parse(["call", *call])
+    assert args.keep_open and args.method == "heater.set" and args.params == ["target=37"]
+    assert not _parse(["call", "heater.set", "target=37"]).keep_open
+
+
+@pytest.mark.parametrize("command", [["call", "heater.set", "--nothing"], ["stop", "extra"]])
+def test_unknown_arguments_are_refused(command):
+    with pytest.raises(SystemExit) as error:
+        _parse(command)
+    assert error.value.code == 2

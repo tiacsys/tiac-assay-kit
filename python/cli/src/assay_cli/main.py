@@ -7,9 +7,13 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import signal
 import sys
+import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 from assay_device import (
@@ -26,7 +30,7 @@ from assay_device import (
 from assay_device.transport import split_address
 
 from . import values
-from .run import EXIT_UNKNOWN, run_script
+from .run import EXIT_UNKNOWN, run_script, say
 
 EXIT_USAGE = 2
 _LOG = logging.getLogger(__name__)
@@ -59,6 +63,9 @@ def _parser() -> argparse.ArgumentParser:
     call = commands.add_parser("call", help="call one method")
     call.add_argument("method", help="group.method, for example heater.set")
     call.add_argument("params", nargs="*", metavar="name=value")
+    call.add_argument(
+        "--keep-open", action="store_true", help="keep the connection open until Ctrl-C"
+    )
 
     run = commands.add_parser("run", help="run a script and save its data")
     run.add_argument("script", type=Path, help="the Lua file")
@@ -79,6 +86,17 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = _parser()
+    args, rest = parser.parse_known_args(argv)
+    # argparse does not take name=value after an option that follows the method.
+    if rest and args.command == "call" and not any(text.startswith("-") for text in rest):
+        args.params += rest
+    elif rest:
+        parser.error(f"unrecognized arguments: {' '.join(rest)}")
+    return args
+
+
 def _command(args: argparse.Namespace) -> int:
     script_values: dict[str, Any] = {}
     if args.command == "run":
@@ -87,7 +105,15 @@ def _command(args: argparse.Namespace) -> int:
             print(f"assay: there is no file {args.script}", file=sys.stderr)
             return EXIT_USAGE
 
-    with Device.connect(args.device, name="assay", refused_wait=_REFUSED_WAIT) as device:
+    lost = threading.Event()  # the session is gone, or the device
+
+    def state_changed(state: str) -> None:
+        if state in ("lost", "session-lost"):
+            lost.set()
+
+    with Device.connect(
+        args.device, name="assay", refused_wait=_REFUSED_WAIT, on_state=state_changed
+    ) as device:
         if args.command == "methods":
             if args.save:
                 device.description.save(args.save)
@@ -103,7 +129,9 @@ def _command(args: argparse.Namespace) -> int:
             for item in method.result:
                 value = result.get(item.name)
                 unit = f" {item.unit}" if item.unit and value is not None else ""
-                print(f"{item.name} = {'-' if value is None else value}{unit}")
+                print(f"{item.name} = {'-' if value is None else value}{unit}", flush=True)
+            if args.keep_open:
+                return _keep_open(device, lost)
         elif args.command == "run":
             url = args.telemetry or telemetry_url(split_address(args.device)[0])
             if args.no_telemetry:
@@ -114,6 +142,35 @@ def _command(args: argparse.Namespace) -> int:
         else:
             return _stop(Scripts(device), args.abort)
     return 0
+
+
+def _keep_open(device: Device, lost: threading.Event) -> int:
+    """Keep the session until Ctrl-C or SIGTERM, or until it is lost."""
+    interrupted = False
+
+    def handle(number: int, frame: FrameType | None) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    old = {}
+    if threading.current_thread() is threading.main_thread():
+        old = {s: signal.signal(s, handle) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        say("assay: the connection stays open. Press Ctrl-C to end it.")
+        while not interrupted and not lost.is_set():
+            time.sleep(0.1)
+        # Here, so that a second Ctrl-C does not stop the goodbye.
+        device.close()
+    finally:
+        for number, handler in old.items():
+            signal.signal(number, handler)
+    if interrupted:
+        return 0
+    say(
+        "assay: the connection to the device is lost. The device may have switched off what "
+        "this call had switched on."
+    )
+    return EXIT_UNKNOWN
 
 
 def _stop(scripts: Scripts, abort: bool) -> int:
@@ -135,7 +192,7 @@ def _stop(scripts: Scripts, abort: bool) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    args = _parse(argv)
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.CRITICAL, format="assay: %(message)s"
     )

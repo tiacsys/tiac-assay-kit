@@ -20,7 +20,14 @@ Give `--device` and `--telemetry` before the command, or set `ASSAY_DEVICE` and
 
 Each command is one session. A service of the device can switch things off when a session ends.
 For example, the sample `samples/rpc` of Bridle stops its fan after `assay call fan.set`. To keep
-such a thing on, use the library and keep the `Device` open.
+such a thing on, add `--keep-open`:
+
+```console
+$ uv run assay call --keep-open heater.set target=37
+```
+
+The command prints the result and keeps the connection until you press Ctrl-C. If the connection
+is lost or the device starts again, the command ends with code 5.
 
 ## run and stop
 
