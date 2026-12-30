@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The example messages of the contract: the library must send and read these bytes.
 
-messages.txt is a copy of tests/subsys/rpc/messages.txt of bridle, commit c9a3bd0b.
+messages.txt is a copy of tests/subsys/rpc/messages.txt of bridle, commit 3d730cdd.
 """
 
 import cbor2
@@ -24,7 +24,7 @@ from assay_device import (
 )
 from fake_device import ReplayDevice, examples
 
-CHECKSUM = 0xE895B807
+CHECKSUM = 0x0970AE81
 
 
 def items():
@@ -129,8 +129,18 @@ def test_checks_and_help():
         echo.check({"text": "µ" * 10 + "x"})
     with pytest.raises(OutOfRange):
         echo.check({"u32": -1})
+    with pytest.raises(OutOfRange, match="from -5 to 5"):
+        echo.check({"i32": 2**40})
+    start = description.method("script.start")
     with pytest.raises(BadParameter):
-        description.method("script.start").check({"name": "a", "values": {"x": float("inf")}})
+        start.check({"name": "a", "values": {"x": float("inf")}})
+    assert "(0 to 16 values, default {})" in start.text()
+    start.check({"name": "a", "values": {str(n): n for n in range(16)}})
+    with pytest.raises(OutOfRange, match="17 values is not from 0 to 16"):
+        start.check({"name": "a", "values": {str(n): n for n in range(17)}})
+    # A limit of a text counts bytes of UTF-8, not characters.
+    with pytest.raises(OutOfRange):
+        start.check({"name": "µ" * 8})
 
 
 def test_save_and_load(tmp_path):

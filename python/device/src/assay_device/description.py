@@ -53,10 +53,10 @@ class Param(Field):
     def text(self) -> str:
         notes = []
         if self.min is not None or self.max is not None:
-            what = "length " if self.type in ("text", "bytes") else ""
+            what = {"text": " bytes", "bytes": " bytes", "values": " values"}.get(self.type, "")
             low = "any" if self.min is None else _number(self.min)
             high = "any" if self.max is None else _number(self.max)
-            notes.append(f"{what}{low} to {high}")
+            notes.append(f"{low} to {high}{what}")
         notes.append("required" if self.required else f"default {self.default!r}")
         return f"{super().text()} ({', '.join(notes)})"
 
@@ -70,9 +70,10 @@ class Param(Field):
             if isinstance(value, numbers.Integral) and not isinstance(value, bool):
                 low, high = _INTEGER_RANGES[self.type]
                 number = int(value)
+                # The limits of the parameter say more than the range of the type.
+                self._limits(number)
                 if not low <= number <= high:
                     self._range(number, low, high)
-                self._limits(number)
                 return number
         elif self.type == "f32":
             if isinstance(value, numbers.Real) and not isinstance(value, bool):
@@ -130,6 +131,7 @@ class Param(Field):
                     f"{self.name}[{key!r}]: only true, false, a finite number or a text", self.name
                 )
             result[key] = item
+        self._limits(len(result), "values")
         return result
 
     def _limits(self, number: int, what: str = "") -> None:
@@ -201,7 +203,26 @@ class Method:
         for name, param in known.items():
             if param.required and name not in values:
                 raise BadParameter(f"{self.full_name} needs the parameter {name!r}", name)
-        return {name: known[name].check(value) for name, value in values.items()}
+        checked = {name: known[name].check(value) for name, value in values.items()}
+        self._check_values_together(known, checked)
+        return checked
+
+    def _check_values_together(
+        self, known: Mapping[str, Param], checked: Mapping[str, Any]
+    ) -> None:
+        """The limit of the number of values is for all parameters of this type together."""
+        names = [name for name in checked if known[name].type == "values"]
+        if len(names) < 2:
+            return
+        count = sum(len(checked[name]) for name in names)
+        for name in names:
+            limit = known[name].max
+            if limit is not None and count > limit:
+                raise OutOfRange(
+                    f"{self.full_name}: {count} values in {', '.join(names)}, "
+                    f"up to {_number(limit)} together",
+                    name,
+                )
 
 
 @dataclass(frozen=True)
