@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 import pytest
 from assay_cli.main import main
@@ -53,7 +54,11 @@ def test_run_saves_the_data(assay, tmp_path, capsys, fake):
     assert record["values"] == {"volume": 3, "dry": True, "f": 2.5, "label": "7"} == fake.values
     assert record["run"] == {"boot": 1000, "number": 1}
     assert record["device"]["telemetry_boot"] == 1000
-    assert "\n".join(record["script"]["lines"]) + "\n" == text
+    assert record["script"]["source"] == "assay.lua"
+    assert (out / "script.lua").read_bytes() == text.encode()
+    assert record["script"]["version"] == record["script"]["crc32"] == zlib.crc32(text.encode())
+    assert record["library"]["version"]
+    assert sorted(p.name for p in out.iterdir()) == ["recording.cbor", "run.json", "script.lua"]
     assert record["start"] < record["end"]
     assert record["device_time_us"]["start"] < record["device_time_us"]["end"]
     assert record["recording"]["has_end"]
@@ -148,7 +153,7 @@ def test_a_script_from_elsewhere(assay, fake, tmp_path, capsys):
 def test_without_telemetry(assay, tmp_path):
     out = tmp_path / "out"
     assert assay("run", script(tmp_path, "x"), "--no-telemetry", "--out", str(out)) == 0
-    assert [p.name for p in out.iterdir()] == ["run.json"]
+    assert sorted(p.name for p in out.iterdir()) == ["run.json", "script.lua"]
 
 
 def record_of(out):
@@ -252,6 +257,44 @@ def test_a_closed_output_does_not_stop_the_recording(fake, tmp_path):
     errors = process.stderr.read()
     assert process.wait(30) == 0, errors
     assert record_of(tmp_path / "out")["recording"]["complete"]
+
+
+def test_the_script_file_is_saved_byte_for_byte(assay, fake, tmp_path):
+    path = tmp_path / "assay.lua"
+    text = "-- Kühlen\r\nx\x0c".encode()
+    path.write_bytes(text)
+    assert assay("run", str(path), "--out", str(tmp_path / "out")) == 0
+    assert (tmp_path / "out" / "script.lua").read_bytes() == text
+
+
+def test_the_values_with_their_defaults(assay, fake, tmp_path):
+    for param in ("b=true", 'label="a \\"b\\"\\n"', "n=7", "f=2.5"):
+        fake.params.append(param)
+    assert assay("run", script(tmp_path, "params"), "--out", str(tmp_path / "out")) == 0
+    record = record_of(tmp_path / "out")
+    assert record["params"] == {"b": True, "label": 'a "b"\n', "n": 7, "f": 2.5}
+
+
+def test_another_script_than_the_file(assay, fake, tmp_path, capsys):
+    fake.version_that_runs = 1
+    assert assay("run", script(tmp_path, "x"), "--out", str(tmp_path / "out")) == 5
+    assert "another version" in capsys.readouterr().err
+    assert record_of(tmp_path / "out")["script"]["version"] == 1
+
+
+def test_a_full_disk_does_not_lose_the_result(assay, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    replace = os.replace
+
+    def full_until_the_reserve_is_gone(source, target):
+        if (out / ".reserve").exists() and b'"done"' in source.read_bytes():
+            raise OSError(errno.ENOSPC, "No space left on device")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", full_until_the_reserve_is_gone)
+    assert assay("run", script(tmp_path, "x"), "--out", str(out)) == 0
+    assert record_of(out)["result"] == "done"
+    assert not list(out.glob("*.tmp")) and not (out / ".reserve").exists()
 
 
 def test_without_a_file_system(assay, fake, tmp_path, capsys):
