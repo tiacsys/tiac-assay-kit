@@ -1,0 +1,6 @@
+{
+  "name": "tiacsys-assay-kit",
+  "private": true,
+  "license": "Apache-2.0",
+  "workspaces": ["web/*"]
+}
