@@ -600,7 +600,7 @@ class _Follower:
         self._on_message = on_message
         self._current: int | None = None
         self._restarted = False
-        self._early: list[str] = []
+        self._early: dict[int, list[str]] = {}  # lines before start returned, of each run
         self._runs: dict[int, list[int | None]] = {}
         self._params: dict[int, dict[str, Any]] = {}
         self._groups: tuple[tm.Group, ...] = ()
@@ -611,9 +611,8 @@ class _Follower:
         """Set the number of the run, when start returns. Messages can be there already."""
         with self._lock:
             self.number = number
-            if self._current == number:
-                for line in self._early:
-                    self._on_line(line)
+            for line in self._early.pop(number, []):
+                self._on_line(line)
             self._early.clear()
             self._apply()
 
@@ -660,8 +659,6 @@ class _Follower:
         if event.source != "script":
             return
         if event.kind == "run" and isinstance(event.value, int):
-            if event.value != self._current:
-                self._early.clear()
             self._current = event.value
             self._runs.setdefault(event.value, [event.at, None])
         elif event.kind == "param" and self._current is not None:
@@ -669,7 +666,7 @@ class _Follower:
             self._params.setdefault(self._current, {})[name] = value
         elif event.kind == "print" and self._current is not None:
             if self.number is None:
-                self._early.append(str(event.value))
+                self._early.setdefault(self._current, []).append(str(event.value))
             elif self.number == self._current:
                 self._on_line(str(event.value))
         elif event.kind == "end" and event.value is not None and self._current is not None:

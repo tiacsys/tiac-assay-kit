@@ -8,7 +8,7 @@ description = "Talk to an assay device over its RPC and read its telemetry"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-dependencies = ["cbor2>=5.6", "websockets>=15"]
+dependencies = ["cbor2>=5.8", "websockets>=15"]
 
 [build-system]
 requires = ["hatchling"]

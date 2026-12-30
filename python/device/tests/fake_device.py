@@ -241,6 +241,9 @@ class FakeDevice(Server):
         self.during_set = None
         self.files = {}
         self.has_files = True
+        self.opens = 0
+        self.refuse_until = 0.0
+        self.stale_answers = 0  # an answer with another id comes first
         self.params = []  # "name=value" that the script uses
         self.version_that_runs = None  # as if another program replaced the script
         self.tail_delay = 0.05  # from "end" to the last block of samples, None: it never comes
@@ -332,6 +335,11 @@ class FakeDevice(Server):
 
     def _open(self, link, keys):
         resumed = False
+        self.opens += 1
+        if time.monotonic() < self.refuse_until:
+            self._error(link, None, 3, "Another client")
+            link.close()
+            return
         if self.session:
             if keys.get("resume") != self.session["id"]:
                 self._error(link, None, 3, "Another client can come back in 2000 ms")
@@ -366,6 +374,9 @@ class FakeDevice(Server):
             link.send(cbor2.dumps([7]))
             self._error(link, None, 1, "Not a message")
             return
+        if self.stale_answers:
+            self.stale_answers -= 1
+            link.send(cbor2.dumps([3, ident + 1000, {"target": -1.0}]))
         if self.bad_answers:
             self.bad_answers -= 1
             link.send(cbor2.dumps([3, ident]))

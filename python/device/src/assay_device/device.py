@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import inspect
 import keyword
+import weakref
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from typing import Any
 from .client import Claim, Client
 from .codec import shortest_f32
 from .description import Description, Group, Method
-from .errors import DescriptionMismatch, NoMethod, TooLarge
+from .errors import DescriptionMismatch, NoMethod, ProtocolError, TooLarge
 from .transport import TcpTransport, split_address
 
 _ANNOTATIONS = {
@@ -70,7 +71,8 @@ class Device:
     """A session with a device, with a function for each method.
 
     Use it in a "with" statement, or call close() at the end. The session stays while the program
-    does other work.
+    does other work. A Device from connect() also ends its session when the program has no
+    reference to it, and at the end of the program.
 
     "expect" is a saved description, or its file. The device must have the same one.
     """
@@ -102,10 +104,12 @@ class Device:
         client = Client(lambda: TcpTransport(host, port), **options)
         client.open()
         try:
-            return cls(client, expect=expect)
+            device = cls(client, expect=expect)
         except BaseException:
             client.close()
             raise
+        weakref.finalize(device, client.close)
+        return device
 
     def close(self) -> None:
         self.client.close()
@@ -148,12 +152,22 @@ class Device:
         fields = self.client.call(method.group, method.name, checked)
         result = Result(fields)
         for item in method.result:
+            value = result.get(item.name)
+            kind = _ANNOTATIONS.get(item.type)
+            if value is not None and kind is not None:
+                allowed = (int, float) if kind is float else (kind,)
+                if not isinstance(value, allowed) or (kind is int and isinstance(value, bool)):
+                    raise ProtocolError(
+                        f"{method.full_name}: {item.name!r} is not of the type {item.type}",
+                        sent=True,
+                    )
             if item.type == "f32" and isinstance(result.get(item.name), float):
                 result[item.name] = shortest_f32(result[item.name])
         return result
 
     def __getattr__(self, name: str) -> _GroupProxy:
-        groups: dict[str, _GroupProxy] = self.__dict__.get("_groups", {})
+        description = self.__dict__.get("_description")
+        groups = description.groups if description else {}
         if name in groups:
             return self[name]
         raise AttributeError(f"The device has no group {name!r}. It has: {', '.join(groups)}")
@@ -161,10 +175,10 @@ class Device:
     def __getitem__(self, name: str) -> _GroupProxy:
         """For a group with the name of a function of this class, for example device["help"]."""
         self._update()
-        return self._groups[name]
+        return _GroupProxy(self, self._description.groups[name])
 
     def __dir__(self) -> list[str]:
-        return [*super().__dir__(), *self._groups]
+        return [*super().__dir__(), *self._description.groups]
 
     def _update(self) -> None:
         """After a new firmware, read the description again."""
@@ -176,7 +190,6 @@ class Device:
 
     def _set_description(self, description: Description) -> None:
         self._description = description
-        self._groups = {n: _GroupProxy(self, g) for n, g in description.groups.items()}
 
     def _function(self, method: Method) -> Callable[..., Result]:
         def function(**params: Any) -> Result:

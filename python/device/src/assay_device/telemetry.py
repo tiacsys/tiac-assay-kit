@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import struct
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -81,6 +82,8 @@ class Block:
         if code is None or self.encoding != 0:
             raise ProtocolError(f"Unknown type {group.type} or encoding {self.encoding}")
         layout = struct.Struct("<" + code * len(group.channels))
+        if not group.channels or len(self.data) % layout.size:
+            raise ProtocolError(f"A block of {len(self.data)} bytes does not fit {group.name}")
         return [
             (
                 self.at + n * self.period,
@@ -123,8 +126,14 @@ def decode_message(raw: bytes) -> Message:
         raise ProtocolError(f"Not a message of the telemetry: {error!r}") from error
 
 
+def _number(value: Any) -> int:
+    if not isinstance(value, int):
+        raise TypeError(f"not a whole number: {value!r}")
+    return value
+
+
 def _event(value: Sequence[Any]) -> Event:
-    return Event(value[1], value[2], value[3], value[4])
+    return Event(_number(value[1]), value[2], value[3], value[4])
 
 
 def _body(value: Any) -> Body:
@@ -137,7 +146,7 @@ def _body(value: Any) -> Body:
             Group(
                 g["name"],
                 g["type"],
-                g["period"],
+                _number(g["period"]),
                 tuple(
                     Channel(c["name"], c["unit"], c["scale"], c["offset"]) for c in g["channels"]
                 ),
@@ -147,7 +156,10 @@ def _body(value: Any) -> Body:
         states = tuple(_event(e) for e in hello["states"])
         return Hello(hello["device"], hello.get("boot"), groups, states, hello["now"])
     if kind == 1:
-        return Block(*value[1:6])
+        group, at, period, encoding, data = value[1:6]
+        if not isinstance(data, bytes):
+            raise TypeError("the samples are not bytes")
+        return Block(_number(group), _number(at), _number(period), _number(encoding), data)
     if kind == 2:
         return _event(value)
     if kind == 3:
@@ -192,6 +204,7 @@ class TelemetryReader:
         self._socket: ClientConnection | None = None
         self._first: bytes | None = None
         self._closed = threading.Event()
+        self._process = os.getpid()
 
     def open(self) -> Hello:
         """Connect and return the hello of the device. read() returns it again."""
@@ -295,7 +308,8 @@ class TelemetryReader:
     def close(self) -> None:
         self._closed.set()
         self.connected = False
-        if self._socket is not None:
+        # After a fork, the connection belongs to the parent: close() would end it.
+        if self._socket is not None and os.getpid() == self._process:
             self._socket.close()
             self._socket = None
 

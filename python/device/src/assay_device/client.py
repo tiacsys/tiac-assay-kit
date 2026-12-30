@@ -9,6 +9,7 @@ Thus the session stays while the program of the user does other work.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -172,6 +173,7 @@ class Client:
         self._send_lock = threading.Lock()
         self._call_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._process = os.getpid()
 
     # ---- Public ----
 
@@ -211,6 +213,7 @@ class Client:
         """
         if self._thread is not None:
             raise AssayError("The client is already open")
+        self._process = os.getpid()
         deadline = time.monotonic() + self._refused_wait
         unanswered = False
         while True:
@@ -239,13 +242,20 @@ class Client:
     def close(self) -> None:
         """End the session with "bye". The device then stops a script of this session."""
         thread = self._thread
+        if os.getpid() != self._process:
+            # After a fork: the session belongs to the parent. Send nothing.
+            self._transport = None
+            return
         if thread is None or self._closing.is_set():
             return
         with self._state:
             transport = self._transport
         if transport is not None and self._send(transport, codec.encode([codec.BYE])):
-            self._bye.wait(2.0)
+            if threading.current_thread() is not thread:
+                self._bye.wait(2.0)
         self._closing.set()
+        if threading.current_thread() is thread:  # the thread ends by itself
+            return
         thread.join(5.0)
         with self._state:
             self._drop()
@@ -291,6 +301,8 @@ class Client:
     def _exchange(
         self, build: Callable[[int], list[Any]], *, session: int | None = None
     ) -> list[Any]:
+        if os.getpid() != self._process:
+            raise AssayError("This client belongs to the parent process. Open a new one.")
         if threading.current_thread() is self._thread:
             raise AssayError("on_event and on_state must not call the device")
         # Taken before the wait for other calls: the session that this thread knows
@@ -384,12 +396,15 @@ class Client:
                 if message[0] == codec.ERROR:
                     code, reason = message[2], message[3]
                     if code == _ERROR_REFUSED:
-                        raise Refused(reason)
+                        raise Refused(
+                            f"{reason}. The other client can also be this program, if it has "
+                            "an open Device that it did not close."
+                        )
                     raise ProtocolError(reason)
             raise TimeoutError("No hello from the device")
-        except ValueError as error:
+        except (ValueError, IndexError, TypeError, KeyError) as error:
             transport.close()
-            raise ProtocolError(str(error)) from error
+            raise ProtocolError(f"Not a valid answer of the device: {error}") from error
         except BaseException:
             transport.close()
             raise

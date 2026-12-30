@@ -264,7 +264,7 @@ class Description:
             )
         try:
             return cls._build(device, checksum, [cbor2.loads(item) for item in data])
-        except (KeyError, TypeError, AttributeError, cbor2.CBORDecodeError) as error:
+        except Exception as error:  # any form of an item can be wrong
             raise ProtocolError(f"The description is not valid: {error!r}") from error
 
     @classmethod

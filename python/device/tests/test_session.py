@@ -3,12 +3,14 @@
 """Sessions, faults of the link, and the telemetry."""
 
 import inspect
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import cbor2
 import pytest
 from assay_device import (
+    AssayError,
     BadState,
     Busy,
     CallTimeout,
@@ -57,7 +59,8 @@ def test_call_and_help(device, capsys):
 def test_the_session_stays_without_calls(fake, device):
     time.sleep(fake.interval * fake.missed / 1000 + 0.3)
     device.heater.set(target=37)
-    assert fake.count == 1
+    # The signs of life keep the connection too, not only the session.
+    assert fake.count == 1 and len(fake.links) == 1
 
 
 def test_a_lost_answer_is_asked_again(fake, device):
@@ -301,3 +304,69 @@ def test_bad_messages_do_not_stop_the_recorder(fake, tmp_path):
         recorder.stop()
     assert recorder.messages == 3 and recorder.unreadable == 1 and recorder.lost == 7
     assert recorder.error is None
+
+
+def test_an_answer_with_another_id_is_not_taken(fake, device):
+    device.heater.set(target=37)
+    fake.stale_answers = 1
+    assert device.heater.state().target == 37
+
+
+def test_a_pause_after_refused(fake):
+    fake.refuse_until = time.monotonic() + 60
+    with pytest.raises(Refused, match="can also be this program"):
+        Device.connect(fake.address, refused_wait=1.5)
+    assert fake.opens <= 4
+    fake.refuse_until = 0
+    with Device.connect(fake.address) as device:
+        opens = fake.opens
+        fake.refuse_until = time.monotonic() + 1.5
+        fake.cut()
+        device.heater.set(target=37)
+    assert fake.opens - opens <= 4
+
+
+def test_the_result_of_a_run_of_another_start(fake, device):
+    scripts = Scripts(device)
+    scripts.upload("one", b"x")
+    run = scripts.start("one")
+    with pytest.raises(NotFound):
+        scripts.result(RunId(run.boot + 1, run.number))
+
+
+def test_a_device_without_a_reference_ends_its_session(fake):
+    assert Device.connect(fake.address).heater.state() is not None
+    wait_for(lambda: fake.session is None, 2.0)
+    Device.connect(fake.address).close()
+
+
+# The child only calls close() and one method, which return before they take a lock.
+@pytest.mark.filterwarnings("ignore:.*use of fork:DeprecationWarning")
+def test_a_child_process_does_not_end_the_session(fake, device):
+    child = os.fork()
+    if child == 0:
+        code = 1
+        try:
+            device.close()
+            device.heater.state()
+        except AssayError:
+            code = 0
+        finally:
+            os._exit(code)
+    assert os.waitpid(child, 0)[1] == 0
+    device.heater.set(target=37)
+    assert fake.count == 1 and len(fake.links) == 1
+
+
+@pytest.mark.parametrize("value", ["x", [1]])
+def test_a_field_of_the_wrong_type(fake, device, value):
+    fake.do_heater_state = lambda: {"target": value}
+    with pytest.raises(ProtocolError):
+        device.heater.state()
+
+
+@pytest.mark.parametrize("answer", [[1], [4, None], [1, "x"]])
+def test_a_wrong_answer_to_open(fake, answer):
+    fake._open = lambda link, keys: link.send(cbor2.dumps(answer))
+    with pytest.raises(ProtocolError):
+        Device.connect(fake.address)
