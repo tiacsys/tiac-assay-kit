@@ -1,0 +1,19 @@
+{
+  "name": "@tiacsys/assay-devkit-layout",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "keywords": [
+    "theia-extension"
+  ],
+  "theiaExtensions": [
+    {
+      "frontend": "frontend-module"
+    }
+  ],
+  "dependencies": {
+    "@theia/core": "1.78.1",
+    "@theia/navigator": "1.78.1"
+  }
+}

@@ -24,6 +24,7 @@
     "vscode.lua": "https://open-vsx.org/api/vscode/lua/1.95.3/file/vscode.lua-1.95.3.vsix"
   },
   "dependencies": {
+    "@tiacsys/assay-devkit-layout": "0.1.0",
     "@theia/core": "1.78.1",
     "@theia/editor": "1.78.1",
     "@theia/filesystem": "1.78.1",
