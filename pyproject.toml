@@ -6,3 +6,26 @@ package = false
 
 [tool.uv.workspace]
 members = ["python/*"]
+
+[tool.uv.sources]
+tiacsys-assay-device = { workspace = true }
+
+[dependency-groups]
+dev = ["mypy", "pytest", "ruff", "tiacsys-assay-device"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["web"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "UP", "W"]
+
+[tool.mypy]
+files = ["python/device/src"]
+python_version = "3.13"
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["python"]
+pythonpath = ["python/device/tests"]
+addopts = "-q --strict-markers --import-mode=importlib"
