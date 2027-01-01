@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 TiaC Systems
 # SPDX-License-Identifier: Apache-2.0
-"""The command "assay"."""
+"""The command "assay-device"."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ _REFUSED_WAIT = 6.0
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="assay", description="Work with an assay device.")
+    parser = argparse.ArgumentParser(prog="assay-device", description="Work with an assay device.")
     parser.add_argument(
         "--device",
         default=os.environ.get("ASSAY_DEVICE", "127.0.0.1"),
@@ -102,7 +102,7 @@ def _command(args: argparse.Namespace) -> int:
     if args.command == "run":
         script_values = {k: values.guess(v) for k, v in values.split(args.values).items()}
         if not args.script.is_file():
-            print(f"assay: there is no file {args.script}", file=sys.stderr)
+            print(f"assay-device: there is no file {args.script}", file=sys.stderr)
             return EXIT_USAGE
 
     lost = threading.Event()  # the session is gone, or the device
@@ -112,7 +112,7 @@ def _command(args: argparse.Namespace) -> int:
             lost.set()
 
     with Device.connect(
-        args.device, name="assay", refused_wait=_REFUSED_WAIT, on_state=state_changed
+        args.device, name="assay-device", refused_wait=_REFUSED_WAIT, on_state=state_changed
     ) as device:
         if args.command == "methods":
             if args.save:
@@ -124,7 +124,7 @@ def _command(args: argparse.Namespace) -> int:
         elif args.command == "call":
             method = device.description.method(args.method)
             if method is None:
-                raise NoMethod(f"There is no method {args.method}. See: assay methods")
+                raise NoMethod(f"There is no method {args.method}. See: assay-device methods")
             result = device.call(args.method, values.typed(method, args.params))
             for item in method.result:
                 value = result.get(item.name)
@@ -156,7 +156,7 @@ def _keep_open(device: Device, lost: threading.Event) -> int:
     if threading.current_thread() is threading.main_thread():
         old = {s: signal.signal(s, handle) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
-        say("assay: the connection stays open. Press Ctrl-C to end it.")
+        say("assay-device: the connection stays open. Press Ctrl-C to end it.")
         while not interrupted and not lost.is_set():
             time.sleep(0.1)
         # Here, so that a second Ctrl-C does not stop the goodbye.
@@ -167,7 +167,7 @@ def _keep_open(device: Device, lost: threading.Event) -> int:
     if interrupted:
         return 0
     say(
-        "assay: the connection to the device is lost. The device may have switched off what "
+        "assay-device: the connection to the device is lost. The device may have switched off what "
         "this call had switched on."
     )
     return EXIT_UNKNOWN
@@ -194,32 +194,35 @@ def _stop(scripts: Scripts, abort: bool) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse(argv)
     logging.basicConfig(
-        level=logging.INFO if args.verbose else logging.CRITICAL, format="assay: %(message)s"
+        level=logging.INFO if args.verbose else logging.CRITICAL, format="assay-device: %(message)s"
     )
     try:
         port = split_address(args.device)[1]
     except ValueError:
         port = 0
     if not 0 < port < 65536:
-        print(f"assay: --device is host or host:port, not {args.device!r}", file=sys.stderr)
+        print(f"assay-device: --device is host or host:port, not {args.device!r}", file=sys.stderr)
         return EXIT_USAGE
     try:
         return _command(args)
     except Refused as error:
-        print(f"assay: {error}", file=sys.stderr)
+        print(f"assay-device: {error}", file=sys.stderr)
         if args.command == "stop":
-            print('assay: to stop a script of "assay run", press Ctrl-C there', file=sys.stderr)
+            print(
+                'assay-device: to stop a script of "assay-device run", press Ctrl-C there',
+                file=sys.stderr,
+            )
         return EXIT_UNKNOWN
     except (BadParameter, OutOfRange) as error:
-        print(f"assay: {error}", file=sys.stderr)
+        print(f"assay-device: {error}", file=sys.stderr)
         return EXIT_USAGE
     except (AssayError, OSError) as error:
-        print(f"assay: {type(error).__name__}: {error}", file=sys.stderr)
+        print(f"assay-device: {type(error).__name__}: {error}", file=sys.stderr)
         return EXIT_UNKNOWN
     except KeyboardInterrupt:
         return 130
     except Exception as error:  # Python would end with 1, which means "the script failed"
-        print(f"assay: internal error: {type(error).__name__}: {error}", file=sys.stderr)
+        print(f"assay-device: internal error: {type(error).__name__}: {error}", file=sys.stderr)
         _LOG.info("Traceback", exc_info=True)
         return EXIT_UNKNOWN
 

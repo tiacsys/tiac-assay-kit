@@ -4,11 +4,14 @@
 [project]
 name = "tiacsys-assay-device"
 version = "0.1.0"
-description = "Talk to an assay device over its RPC and read its telemetry"
+description = "Library and command for an assay device: call its methods, run scripts, save data"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = ["cbor2>=5.8", "websockets>=15"]
+
+[project.scripts]
+assay-device = "assay_device.cli.main:main"
 
 [build-system]
 requires = ["hatchling"]

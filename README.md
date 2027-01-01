@@ -14,10 +14,9 @@ them, and store the data.
 * `python/`: Python packages, one [uv](https://docs.astral.sh/uv/) workspace
 * `web/`: npm projects, one npm workspace. The web IDE is in [`web/ide`](web/ide/README.md).
 
-| Package                              | Content                                   |
-|--------------------------------------|-------------------------------------------|
-| [`python/device`](python/device)     | Library: RPC client and telemetry reader  |
-| [`python/cli`](python/cli)           | Command `assay`: run a script, save data  |
+| Package                          | Content                                           |
+|----------------------------------|---------------------------------------------------|
+| [`python/device`](python/device) | Library and command `assay-device` for the device |
 
 ## Get started
 
@@ -32,7 +31,7 @@ them, and store the data.
    $ ./build/zephyr/zephyr.exe
    ```
 
-3. In the root folder of the kit, run `uv sync`, then `uv run assay methods`.
+3. In the root folder of the kit, run `uv sync`, then `uv run assay-device methods`.
 
 ## Checks
 

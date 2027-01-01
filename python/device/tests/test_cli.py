@@ -14,8 +14,8 @@ import zlib
 
 import cbor2
 import pytest
-from assay_cli.main import _parse, main
 from assay_device import Device, Run, Scripts, read_recording
+from assay_device.cli.main import _parse, main
 from fake_device import DeviceFault, FakeDevice
 
 
@@ -117,7 +117,7 @@ def test_a_start_with_unknown_end_keeps_the_data(assay, fake, tmp_path):
 
 @pytest.mark.parametrize("text, signals, code", [("wait", 1, 3), ("stubborn", 2, 4)])
 def test_ctrl_c_stops_and_aborts(fake, tmp_path, text, signals, code):
-    command = [sys.executable, "-m", "assay_cli.main", "--device", fake.address]
+    command = [sys.executable, "-m", "assay_device.cli.main", "--device", fake.address]
     command += ["--telemetry", fake.telemetry.url, "run", script(tmp_path, text)]
     command += ["--out", str(tmp_path / "out")]
     process = subprocess.Popen(command, stderr=subprocess.PIPE, text=True, env=os.environ)
@@ -261,7 +261,7 @@ def test_telemetry_of_another_device(assay, fake, tmp_path, capsys):
 
 
 def test_a_closed_output_does_not_stop_the_recording(fake, tmp_path):
-    command = [sys.executable, "-m", "assay_cli.main", "--device", fake.address]
+    command = [sys.executable, "-m", "assay_device.cli.main", "--device", fake.address]
     command += ["--telemetry", fake.telemetry.url, "run", script(tmp_path, "x")]
     command += ["--out", str(tmp_path / "out")]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -542,8 +542,8 @@ def test_a_wrong_device_address(capsys, address):
 
 @contextlib.contextmanager
 def kept_open(fake, *call):
-    """Run "assay call --keep-open", and give the process when the connection stays open."""
-    command = [sys.executable, "-m", "assay_cli.main", "--device", fake.address]
+    """Run "assay-device call --keep-open", and give the process when the connection stays open."""
+    command = [sys.executable, "-m", "assay_device.cli.main", "--device", fake.address]
     command += ["call", "--keep-open", *(call or ["heater.set", "target=37"])]
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=os.environ

@@ -221,7 +221,7 @@ class Run:
                 raise
             raise Failed(
                 f"{error.reason}: the file system of the device is full. Delete scripts, or let "
-                "each run delete its own (delete_script, or assay run --delete-script)",
+                "each run delete its own (delete_script, or assay-device run --delete-script)",
                 code=error.code,
             ) from error
         self._uploaded = True

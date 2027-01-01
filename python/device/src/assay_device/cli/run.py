@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 TiaC Systems
 # SPDX-License-Identifier: Apache-2.0
-"""The command "assay run": print what a Run of the library tells, and give the exit code."""
+"""The command "assay-device run": print what a Run of the library tells, and give the exit code."""
 
 from __future__ import annotations
 
@@ -102,7 +102,7 @@ def run_script(
         on_line=line,
         on_note=say,
         delete_script=delete_script,
-        client={"name": "assay", "version": version("tiacsys-assay-cli")},
+        client={"name": "assay-device", "version": version("tiacsys-assay-device")},
     )
     with _interrupts(run):
         try:
@@ -110,7 +110,9 @@ def run_script(
         except RunCancelled:
             return EXIT_INTERRUPTED
         except Busy as error:
-            raise Busy(f"{error.reason}. To end it, use: assay stop", code=error.code) from error
+            raise Busy(
+                f"{error.reason}. To end it, use: assay-device stop", code=error.code
+            ) from error
         except ConnectionLost as error:
             if "telemetry" not in str(error):
                 raise
@@ -144,9 +146,9 @@ def _end(report: RunReport, out: Path) -> int:
     if isinstance(failure, KeyboardInterrupt):
         return EXIT_INTERRUPTED
     if failure is not None:
-        say(f"assay: {type(failure).__name__}: {failure}")
+        say(f"assay-device: {type(failure).__name__}: {failure}")
         if isinstance(failure, Busy):
-            say("assay: to end that script, use: assay stop")
+            say("assay-device: to end that script, use: assay-device stop")
         return EXIT_UNKNOWN
     run = report.run
     if run is None:
