@@ -2,7 +2,7 @@
 
 A Python library for an assay device, and the command `assay-device`. The library calls the methods
 of the device over the RPC and reads the telemetry. The messages are in `rpc.cddl` and `telemetry.cddl` of
-[Bridle](https://github.com/tiacsys/bridle). The library is for Python 3.11 or newer.
+[Bridle](https://github.com/tiacsys/bridle). The library is for Python 3.13 or newer.
 
 > [!CAUTION]
 > The disclaimer in the [README of the kit](../../README.md) applies: this is not a medical device.
